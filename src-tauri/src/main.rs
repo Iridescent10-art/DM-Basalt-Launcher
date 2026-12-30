@@ -398,6 +398,20 @@ async fn uninstall_engine_base(state: State<'_, AppState>, path: String) -> Resu
 }
 
 #[tauri::command]
+async fn uninstall_model(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    let (basalt_dir, models_dir) = {
+        let g = state.settings.lock().await;
+        (g.basalt_dir.clone(), g.models_dir.clone())
+    };
+    let busy = state.engine.status().await.state != "stopped";
+    tauri::async_runtime::spawn_blocking(move || {
+        deployer::uninstall_model(&basalt_dir, &models_dir, &path, busy)
+    })
+    .await
+    .map_err(|e| format!("卸载模型失败: {}", e))?
+}
+
+#[tauri::command]
 async fn exit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.engine.stop(&app).await;
     state.downloader.cancel().await;
@@ -525,6 +539,7 @@ fn main() {
             cancel_base_deploy,
             scan_engine_bases,
             uninstall_engine_base,
+            uninstall_model,
             exit_app,
             set_close_action,
         ])

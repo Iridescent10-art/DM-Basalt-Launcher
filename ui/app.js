@@ -17,6 +17,7 @@ let dlActive = false;
 let logLines = [];
 let engineBases = [];
 let uninstallArmed = null; // 卸载二次确认：已点过一次的底座路径
+let modelUninstallArmed = null; // 模型卸载二次确认：已点过一次的模型 full_path
 
 // Agent Hub state
 let activeProto = "openai"; // openai | responses | anthropic
@@ -544,17 +545,43 @@ function renderModelsTable() {
     const fit = estimateModelFit(m.size_gib);
     const tr = document.createElement("tr");
     if (m.filename.toLowerCase() === curName) tr.classList.add("selected");
+    const inUse = m.filename.toLowerCase() === curName;
+    const armed = modelUninstallArmed === m.full_path;
     tr.innerHTML = `
       <td>${m.filename}</td>
       <td>${m.bpw_tag}</td>
       <td>${m.size_gib.toFixed(2)} GiB</td>
       <td><span class="fit-pill ${fit.cls}">${fit.text}</span></td>
       <td>${m.has_profile ? "已有 .prof" : "—"}</td>
+      <td><button class="btn ${armed ? "btn-primary" : "btn-secondary"} btn-sm btn-uninstall-model">${armed ? (inUse ? "再次点击确认(配置在用)" : "再次点击确认") : "卸载"}</button></td>
     `;
     tr.addEventListener("click", () => {
       $("cfg-model").value = m.rel_path;
       tbody.querySelectorAll("tr").forEach((r) => r.classList.remove("selected"));
       tr.classList.add("selected");
+    });
+    tr.querySelector(".btn-uninstall-model").addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (modelUninstallArmed !== m.full_path) {
+        modelUninstallArmed = m.full_path;
+        renderModelsTable();
+        return;
+      }
+      modelUninstallArmed = null;
+      try {
+        const msg = await invoke("uninstall_model", { path: m.full_path });
+        showToast("卸载完成", msg, "success", 4000);
+      } catch (e) {
+        showToast("卸载失败", String(e), "error", 5000);
+      }
+      try {
+        localModels = await invoke("refresh_models");
+        renderModelsTable();
+        renderHome();
+        renderAgentHub();
+      } catch (e) {
+        /* ignore */
+      }
     });
     tbody.appendChild(tr);
   }
@@ -656,7 +683,6 @@ function renderEngineStatus(st) {
 
 function updateBranchBadge() {
   const eff = resolveEffectiveBranch();
-  $("title-branch-tag").textContent = `${getBranchLabel(eff)} · Fluent`;
   if ($("set-branch-detect") && lastHwSnap) {
     const archZh = { blackwell: "Blackwell (RTX 50 系)", ada: "Ada Lovelace (RTX 40 系)", ampere: "Ampere (RTX 30 系)" }[lastHwSnap.gpu_arch] || "其他 / 通用";
     $("set-branch-detect").textContent = `已识别架构: ${archZh}  →  推荐分支: ${getBranchLabel(eff)}`;

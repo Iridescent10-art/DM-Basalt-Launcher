@@ -1,5 +1,6 @@
 use serde::Serialize;
 use std::fs;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use crate::downloader::DownloadManager;
 use crate::engine::EngineManager;
 use crate::updater::check_branch_update;
+use crate::config::effective_models_dir;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const CANCELLED: &str = "__DEPLOY_CANCELLED__";
@@ -487,6 +489,56 @@ pub async fn deploy_base(
     })
 }
 
+/// 独立卸载一个已安装的模型文件（.basalt）。与底座卸载互不影响：
+/// 只允许删除底座 models/ 或自定义模型目录内的 .basalt；服务运行中禁止卸载。
+pub fn uninstall_model(
+    basalt_dir: &str,
+    custom_models_dir: &str,
+    target: &str,
+    engine_running: bool,
+) -> Result<String, String> {
+    if engine_running {
+        return Err("服务正在运行，请先在启动台停止服务后再卸载模型".to_string());
+    }
+    let tgt = Path::new(target.trim());
+    if !tgt.is_file() {
+        return Err("模型文件不存在".to_string());
+    }
+    let is_basalt = tgt
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("basalt"))
+        .unwrap_or(false);
+    if !is_basalt {
+        return Err("只允许卸载 .basalt 模型文件".to_string());
+    }
+    let tgt_canon = fs::canonicalize(tgt).map_err(|e| format!("无法解析模型路径: {}", e))?;
+    let allowed = [
+        effective_models_dir(basalt_dir, custom_models_dir),
+        Path::new(basalt_dir).join("models"),
+    ];
+    let mut inside = false;
+    for d in &allowed {
+        if let Ok(dc) = fs::canonicalize(d) {
+            if tgt_canon.starts_with(&dc) {
+                inside = true;
+                break;
+            }
+        }
+    }
+    if !inside {
+        return Err("模型不在底座 models/ 或自定义模型目录内，拒绝删除".to_string());
+    }
+    let size = fs::metadata(tgt).map(|m| m.len()).unwrap_or(0);
+    fs::remove_file(tgt).map_err(|e| format!("删除失败 {}: {}", tgt.display(), e))?;
+    let name = tgt.file_name().and_then(|n| n.to_str()).unwrap_or("模型");
+    Ok(format!(
+        "已卸载模型 {}，释放 {:.2} GiB",
+        name,
+        size as f64 / (1024.0 * 1024.0 * 1024.0)
+    ))
+}
+
 // ===== 已安装底座扫描 / 卸载 =====
 
 #[derive(Debug, Clone, Serialize)]
@@ -505,7 +557,6 @@ pub struct EngineBaseInfo {
 }
 
 fn is_reparse_point(md: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
     md.file_attributes() & 0x400 != 0
 }
 
@@ -551,10 +602,19 @@ fn path_size_no_follow(p: &Path) -> u64 {
 /// 递归删除目录，但不跟随 junction / 符号链接（只删链接本身，不删链接目标里的内容）
 fn remove_tree_no_follow(p: &Path) -> std::io::Result<()> {
     let md = fs::symlink_metadata(p)?;
+    let attrs = md.file_attributes();
+    let reparse = attrs & 0x400 != 0;
+    let dir_attr = attrs & 0x10 != 0;
+    if reparse {
+        // junction / 目录符号链接：symlink_metadata 下 is_dir() 为 false，必须用 remove_dir 删链接本身；
+        // 文件符号链接则用 remove_file。绝不递归进链接目标。
+        return if dir_attr || md.is_dir() {
+            fs::remove_dir(p)
+        } else {
+            fs::remove_file(p)
+        };
+    }
     if md.is_dir() {
-        if is_reparse_point(&md) {
-            return fs::remove_dir(p);
-        }
         for e in fs::read_dir(p)? {
             remove_tree_no_follow(&e?.path())?;
         }

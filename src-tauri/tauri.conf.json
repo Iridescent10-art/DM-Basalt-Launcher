@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Basalt Launcher",
+  "productName": "DM-Basalt-Launcher",
   "version": "2.0.0",
   "identifier": "com.local.basalt-launcher",
   "build": {
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "DM · Basalt Launcher · Fluent",
+        "title": "DM-Basalt-Launcher",
         "width": 1160,
         "height": 780,
         "minWidth": 960,
