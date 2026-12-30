@@ -127,8 +127,8 @@ function renderBasesTable() {
     return;
   }
   empty.textContent = engineBases.some((b) => b.shared_data)
-    ? "共有 " + engineBases.length + " 个底座；带「保留数据」标记的底座被当前底座引用（models/.venv junction），卸载只删除引擎文件、保留模型与虚拟环境。"
-    : "共有 " + engineBases.length + " 个底座；卸载会删除整个底座目录（当前使用中的底座不能卸载）。";
+    ? "共有 " + engineBases.length + " 个底座；带「保留数据」标记的底座被当前底座引用（models/.venv junction），卸载只删除引擎文件、保留模型与虚拟环境；当前底座的卸载需先停止服务，卸载后自动切换到其他底座。"
+    : "共有 " + engineBases.length + " 个底座；卸载会删除整个底座目录；当前底座在服务停止时也可卸载，卸载后自动切换到其他已安装底座。";
   for (const b of engineBases) {
     const tr = document.createElement("tr");
     const status = b.is_current
@@ -137,9 +137,7 @@ function renderBasesTable() {
         ? '<span class="fit-pill">可选 · 保留数据卸载</span>'
         : '<span class="fit-pill">可选</span>';
     const armed = uninstallArmed === b.path;
-    const action = b.is_current
-      ? '<button class="btn btn-secondary btn-sm" disabled>卸载</button>'
-      : `<button class="btn ${armed ? "btn-primary" : "btn-secondary"} btn-sm btn-uninstall-base" data-path="${b.path.replace(/"/g, "&quot;")}">${armed ? "再次点击确认" : b.shared_data ? "卸载(保留数据)" : "卸载"}</button>`;
+    const action = `<button class="btn ${armed ? "btn-primary" : "btn-secondary"} btn-sm btn-uninstall-base" data-path="${b.path.replace(/"/g, "&quot;")}">${armed ? "再次点击确认" : b.shared_data ? "卸载(保留数据)" : "卸载"}</button>`;
     tr.innerHTML = `
       <td>${b.version}</td>
       <td>${b.branch}</td>
@@ -164,6 +162,7 @@ function renderBasesTable() {
       try {
         const msg = await invoke("uninstall_engine_base", { path });
         showToast("卸载完成", msg, "success", 5000);
+        await refreshAfterDeploy();
       } catch (e) {
         showToast("卸载失败", String(e), "error", 5000);
       }

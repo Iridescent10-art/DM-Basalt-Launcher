@@ -702,7 +702,12 @@ pub fn scan_engine_bases(current_basalt_dir: &str, custom_root: &str) -> Vec<Eng
 
 /// 卸载一个非当前使用的底座目录。若当前底座的 models/.venv junction 指向该目录内部，
 /// 则保留这些被引用的数据目录，只删除引擎文件，避免破坏当前底座与模型数据。
-pub fn uninstall_engine_base(current_basalt_dir: &str, target: &str) -> Result<String, String> {
+/// 当前底座在服务未运行（engine_running == false）时也允许卸载，调用方随后负责切换 basalt_dir。
+pub fn uninstall_engine_base(
+    current_basalt_dir: &str,
+    target: &str,
+    engine_running: bool,
+) -> Result<String, String> {
     let cur = Path::new(current_basalt_dir.trim());
     let tgt = Path::new(target.trim());
     if !tgt.is_dir() || !tgt.join("bin").join("basalt.exe").is_file() {
@@ -710,10 +715,10 @@ pub fn uninstall_engine_base(current_basalt_dir: &str, target: &str) -> Result<S
     }
     let cur_canon = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
     let tgt_canon = fs::canonicalize(tgt).unwrap_or_else(|_| tgt.to_path_buf());
-    if cur_canon == tgt_canon {
-        return Err("当前正在使用的底座不能卸载，请先切换或部署到其他底座".to_string());
+    if cur_canon == tgt_canon && engine_running {
+        return Err("该底座的服务正在运行，请先在启动台停止服务再卸载".to_string());
     }
-    if cur_canon.starts_with(&tgt_canon) {
+    if cur_canon != tgt_canon && cur_canon.starts_with(&tgt_canon) {
         return Err("不能卸载包含当前底座的上级目录".to_string());
     }
 

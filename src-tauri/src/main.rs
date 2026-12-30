@@ -360,10 +360,41 @@ async fn scan_engine_bases(
 
 #[tauri::command]
 async fn uninstall_engine_base(state: State<'_, AppState>, path: String) -> Result<String, String> {
-    let current = state.settings.lock().await.basalt_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || deployer::uninstall_engine_base(&current, &path))
+    let (current, root) = {
+        let g = state.settings.lock().await;
+        (g.basalt_dir.clone(), g.deploy_root.clone())
+    };
+    let est = state.engine.status().await.state;
+    let busy = est != "stopped";
+    let is_current = match (fs::canonicalize(&current), fs::canonicalize(&path)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    let cur_for_uninstall = current.clone();
+    let target = path.clone();
+    let mut msg = tauri::async_runtime::spawn_blocking(move || {
+        deployer::uninstall_engine_base(&cur_for_uninstall, &target, busy)
+    })
         .await
-        .map_err(|e| format!("卸载底座失败: {}", e))?
+        .map_err(|e| format!("卸载底座失败: {}", e))??;
+    if is_current {
+        let remaining = deployer::scan_engine_bases(&current, &root);
+        let next = remaining.into_iter().next().map(|b| b.path);
+        let mut g = state.settings.lock().await;
+        match next {
+            Some(p) => {
+                g.basalt_dir = p.clone();
+                let _ = g.save();
+                msg.push_str(&format!("；已切换到底座: {}", p));
+            }
+            None => {
+                g.basalt_dir = String::new();
+                let _ = g.save();
+                msg.push_str("；没有其他已安装底座，请重新部署");
+            }
+        }
+    }
+    Ok(msg)
 }
 
 #[tauri::command]
