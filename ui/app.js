@@ -127,9 +127,8 @@ function renderBasesTable() {
     empty.textContent = "未扫描到已安装的底座。";
     return;
   }
-  empty.textContent = engineBases.some((b) => b.shared_data)
-    ? "共有 " + engineBases.length + " 个底座；带「保留数据」标记的底座被当前底座引用（models/.venv junction），卸载只删除引擎文件、保留模型与虚拟环境；当前底座的卸载需先停止服务，卸载后自动切换到其他底座。"
-    : "共有 " + engineBases.length + " 个底座；卸载会删除整个底座目录；当前底座在服务停止时也可卸载，卸载后自动切换到其他已安装底座。";
+  empty.textContent =
+    "共有 " + engineBases.length + " 个底座；卸载底座会删除引擎文件，但会保留模型数据（真实 models 目录会迁移到同级 basalt-models 并设为自定义模型目录；被其它底座 junction 引用的目录原位保留），模型可在模型列表中单独卸载；服务运行中需先停止服务，当前底座卸载后自动切换到其它已安装底座。";
   for (const b of engineBases) {
     const tr = document.createElement("tr");
     const status = b.is_current

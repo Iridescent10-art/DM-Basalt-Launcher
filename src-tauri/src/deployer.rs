@@ -760,14 +760,28 @@ pub fn scan_engine_bases(current_basalt_dir: &str, custom_root: &str) -> Vec<Eng
     list
 }
 
-/// 卸载一个非当前使用的底座目录。若当前底座的 models/.venv junction 指向该目录内部，
-/// 则保留这些被引用的数据目录，只删除引擎文件，避免破坏当前底座与模型数据。
-/// 当前底座在服务未运行（engine_running == false）时也允许卸载，调用方随后负责切换 basalt_dir。
+#[derive(Debug, Clone, Serialize)]
+pub struct UninstallReport {
+    pub message: String,
+    /// 若底座内含真实 models 目录，被迁移保留到的新位置（调用方写入 settings.models_dir）
+    pub moved_models_to: Option<String>,
+    /// 因被其它底座 junction 引用而原位保留的目录名
+    pub kept_paths: Vec<String>,
+}
+
+/// 卸载一个底座目录（当前底座在服务未运行 engine_running == false 时也允许，调用方随后切换 basalt_dir）。
+///
+/// 底座与模型独立：
+/// - 底座内的 `models` 若是真实目录（模型数据），卸载前先迁到同级 `basalt-models` 保留，
+///   新位置通过 UninstallReport.moved_models_to 返回（调用方写入 settings.models_dir）；
+/// - 其它底座通过 junction 引用的目录（models/.venv）一律原位保留；
+/// - junction / 符号链接只删链接本身，不进入目标。
 pub fn uninstall_engine_base(
     current_basalt_dir: &str,
+    custom_root: &str,
     target: &str,
     engine_running: bool,
-) -> Result<String, String> {
+) -> Result<UninstallReport, String> {
     let cur = Path::new(current_basalt_dir.trim());
     let tgt = Path::new(target.trim());
     if !tgt.is_dir() || !tgt.join("bin").join("basalt.exe").is_file() {
@@ -782,17 +796,59 @@ pub fn uninstall_engine_base(
         return Err("不能卸载包含当前底座的上级目录".to_string());
     }
 
+    // 其它已安装底座通过 junction 引用的路径：原位保留，避免破坏它们
     let mut keep: Vec<PathBuf> = Vec::new();
-    for n in ["models", ".venv"] {
-        let link = cur.join(n);
-        if let Ok(md) = fs::symlink_metadata(&link) {
-            if is_reparse_point(&md) {
-                if let Ok(t) = fs::canonicalize(&link) {
-                    if let Ok(rel) = t.strip_prefix(&tgt_canon) {
-                        if !rel.as_os_str().is_empty() {
-                            keep.push(tgt.join(rel));
+    for b in scan_engine_bases(current_basalt_dir, custom_root) {
+        let bp = fs::canonicalize(&b.path).unwrap_or_else(|_| PathBuf::from(&b.path));
+        if bp == tgt_canon {
+            continue;
+        }
+        for n in ["models", ".venv"] {
+            let link = Path::new(&b.path).join(n);
+            if let Ok(md) = fs::symlink_metadata(&link) {
+                if is_reparse_point(&md) {
+                    if let Ok(t) = fs::canonicalize(&link) {
+                        if let Ok(rel) = t.strip_prefix(&tgt_canon) {
+                            if !rel.as_os_str().is_empty() {
+                                let kp = tgt.join(rel);
+                                if !keep.iter().any(|k| k == &kp) {
+                                    keep.push(kp);
+                                }
+                            }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // 真实 models 目录（非 junction）是模型数据：卸载底座前先迁出到同级目录保留
+    let mut moved_models_to: Option<PathBuf> = None;
+    let models_dir = tgt.join("models");
+    if let Ok(md) = fs::symlink_metadata(&models_dir) {
+        if md.is_dir() && !is_reparse_point(&md) {
+            let models_canon = fs::canonicalize(&models_dir).ok();
+            let referenced = models_canon.is_some()
+                && keep.iter().any(|k| {
+                    fs::canonicalize(k)
+                        .ok()
+                        .map(|kc| match &models_canon {
+                            Some(mc) => kc.starts_with(mc) || mc.starts_with(&kc),
+                            None => false,
+                        })
+                        .unwrap_or(false)
+                });
+            if !referenced {
+                if let Some(dest) = sibling_unique_dir(tgt, "basalt-models") {
+                    fs::rename(&models_dir, &dest).map_err(|e| {
+                        format!(
+                            "保留模型数据失败（迁移 {} -> {}）: {}",
+                            models_dir.display(),
+                            dest.display(),
+                            e
+                        )
+                    })?;
+                    moved_models_to = Some(dest);
                 }
             }
         }
@@ -816,7 +872,11 @@ pub fn uninstall_engine_base(
         remove_tree_no_follow(&p).map_err(|err| format!("删除失败 {}: {}", p.display(), err))?;
         freed += sz;
     }
-    if keep.is_empty() {
+    // 目录已空则删除目录本身；仍有被引用保留项则保留目录
+    let empty = fs::read_dir(tgt)
+        .map(|mut d| d.next().is_none())
+        .unwrap_or(false);
+    if empty {
         let _ = fs::remove_dir(tgt);
     }
     // 同名临时 zip（下载残留）
@@ -829,14 +889,43 @@ pub fn uninstall_engine_base(
 
     let freed_mib = freed as f64 / 1048576.0;
     let name = tgt.file_name().and_then(|n| n.to_str()).unwrap_or("底座");
-    if kept_names.is_empty() {
-        Ok(format!("已卸载 {}，释放 {:.1} MiB", name, freed_mib))
+    let mut message = if kept_names.is_empty() {
+        format!("已卸载 {}，释放 {:.1} MiB", name, freed_mib)
     } else {
-        Ok(format!(
-            "已卸载 {} 的引擎文件，释放 {:.1} MiB；保留了被当前底座引用的 {}（解除引用前不会删除这部分数据）",
+        format!(
+            "已卸载 {} 的引擎文件，释放 {:.1} MiB；保留了被其它底座引用的 {}",
             name,
             freed_mib,
             kept_names.join("、")
-        ))
+        )
+    };
+    if let Some(dest) = &moved_models_to {
+        message.push_str(&format!("；模型目录已保留并迁移到 {}", dest.display()));
+    }
+    Ok(UninstallReport {
+        message,
+        moved_models_to: moved_models_to.map(|p| p.to_string_lossy().to_string()),
+        kept_paths: kept_names,
+    })
+}
+
+/// 在 base 的同级目录里找一个不存在的目录名（如 <parent>/basalt-models、basalt-models-2 ...）
+fn sibling_unique_dir(base: &Path, prefix: &str) -> Option<PathBuf> {
+    let parent = base.parent()?;
+    let mut n = 1u32;
+    loop {
+        let name = if n == 1 {
+            prefix.to_string()
+        } else {
+            format!("{}-{}", prefix, n)
+        };
+        let cand = parent.join(&name);
+        if !cand.exists() {
+            return Some(cand);
+        }
+        n += 1;
+        if n > 999 {
+            return None;
+        }
     }
 }

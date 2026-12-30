@@ -378,12 +378,25 @@ async fn uninstall_engine_base(state: State<'_, AppState>, path: String) -> Resu
         _ => false,
     };
     let cur_for_uninstall = current.clone();
+    let root_for_uninstall = root.clone();
     let target = path.clone();
-    let mut msg = tauri::async_runtime::spawn_blocking(move || {
-        deployer::uninstall_engine_base(&cur_for_uninstall, &target, busy)
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        deployer::uninstall_engine_base(&cur_for_uninstall, &root_for_uninstall, &target, busy)
     })
-        .await
-        .map_err(|e| format!("卸载底座失败: {}", e))??;
+    .await
+    .map_err(|e| format!("卸载底座失败: {}", e))??;
+    let mut msg = report.message.clone();
+    // 底座里的真实 models 目录已迁出保留：若用户没设置自定义模型目录，就把它登记为模型目录
+    if let Some(moved) = &report.moved_models_to {
+        let mut g = state.settings.lock().await;
+        if g.models_dir.trim().is_empty() {
+            g.models_dir = moved.clone();
+            let _ = g.save();
+            msg.push_str("；已设为自定义模型目录");
+        } else {
+            msg.push_str("（已设自定义模型目录，未更改设置）");
+        }
+    }
     if is_current {
         let remaining = deployer::scan_engine_bases(&current, &root);
         let next = remaining.into_iter().next().map(|b| b.path);
