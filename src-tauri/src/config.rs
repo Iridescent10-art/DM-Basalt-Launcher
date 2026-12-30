@@ -182,7 +182,7 @@ impl Default for CustomPreset {
             model: String::new(),
             kv: "int8".to_string(),
             kv_resident: "0".to_string(),
-            max_context: 65536,
+            max_context: 131072,
             max_running: 1,
             ple_io: "direct".to_string(),
             vision: "off".to_string(),
