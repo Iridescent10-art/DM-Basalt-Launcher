@@ -100,11 +100,11 @@ html, body {
 }
 
 .app-logo {
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   border-radius: 4px;
-  background: linear-gradient(135deg, var(--accent), #4CC2FF);
-  box-shadow: 0 1px 4px rgba(0, 120, 212, 0.45);
+  background: url("icon.png") center / contain no-repeat;
+  flex-shrink: 0;
 }
 
 .app-title {
