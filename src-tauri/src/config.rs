@@ -211,6 +211,7 @@ pub struct LauncherSettings {
     pub provider_id: String,
     pub provider_name: String,
     pub custom_presets: Vec<CustomPreset>,
+    pub close_action: String, // ask | minimize | exit
 }
 
 impl Default for LauncherSettings {
@@ -229,6 +230,7 @@ impl Default for LauncherSettings {
             provider_id: "custom".to_string(),
             provider_name: String::new(),
             custom_presets: Vec::new(),
+            close_action: "ask".to_string(),
         }
     }
 }
@@ -248,6 +250,9 @@ impl LauncherSettings {
             if let Ok(mut s) = serde_json::from_str::<LauncherSettings>(&text) {
                 if s.basalt_dir.trim().is_empty() || !Path::new(&s.basalt_dir).exists() {
                     s.basalt_dir = auto_detect_basalt_dir();
+                }
+                if !["ask", "minimize", "exit"].contains(&s.close_action.as_str()) {
+                    s.close_action = "ask".to_string();
                 }
                 return s;
             }

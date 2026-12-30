@@ -11,6 +11,90 @@ use tokio::sync::Mutex;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Find the PID listening on a local TCP port (Windows `netstat -ano`).
+fn pid_listening_on(port: u16) -> Option<u32> {
+    let out = std::process::Command::new("netstat")
+        .args(["-ano"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let c: Vec<&str> = line.split_whitespace().collect();
+        if c.len() >= 5
+            && c[0].eq_ignore_ascii_case("TCP")
+            && c[3].eq_ignore_ascii_case("LISTENING")
+        {
+            if c[1].rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()) == Some(port) {
+                if let Ok(pid) = c[4].parse::<u32>() {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Walk up the parent chain and return the topmost process that belongs to the
+/// Basalt service (basalt.exe wrapper or python -m serve.server). Returns None
+/// if the chain is NOT a Basalt service, so unrelated programs on the port are
+/// never killed.
+fn service_root_pid(pid: u32) -> Option<u32> {
+    let script = r#"
+$ErrorActionPreference='SilentlyContinue'
+$p = Get-CimInstance Win32_Process -Filter 'ProcessId=__PID__'
+if(-not $p){ Write-Output 'NONE'; exit 0 }
+$b = ($p.Name -eq 'basalt.exe') -or ($p.Name -eq 'python.exe' -and $p.CommandLine -match 'serve\.server|basalt')
+if(-not $b){ Write-Output 'NONE'; exit 0 }
+$root = $p
+while($true){
+  $ppid = $root.ParentProcessId
+  if(-not $ppid){ break }
+  $par = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $ppid)
+  if(-not $par){ break }
+  $ok = ($par.Name -eq 'basalt.exe') -or ($par.Name -eq 'python.exe' -and $par.CommandLine -match 'serve\.server|basalt')
+  if($ok){ $root = $par } else { break }
+}
+Write-Output $root.ProcessId
+"#
+    .replace("__PID__", &pid.to_string());
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    let first = s.lines().next()?.trim();
+    first.parse::<u32>().ok()
+}
+
+fn kill_tree(pid: u32) {
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
+/// Kill any Basalt service still listening on `port`, even if the launcher
+/// lost track of its PID (e.g. the previous launcher was force-killed).
+fn cleanup_port_service(port: u16) -> Option<u32> {
+    let mut killed = None;
+    for _ in 0..3 {
+        let pid = match pid_listening_on(port) {
+            Some(p) => p,
+            None => break,
+        };
+        let root = match service_root_pid(pid) {
+            Some(r) => r,
+            None => break,
+        };
+        kill_tree(root);
+        killed = Some(root);
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    killed
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineStatusPayload {
     pub state: String, // stopped | starting | running | stopping
@@ -22,6 +106,7 @@ pub struct EngineStatusPayload {
 pub struct EngineInner {
     pub state: String,
     pub pid: Option<u32>,
+    pub port: u16,
     pub url: String,
     pub started_at: Option<Instant>,
 }
@@ -37,6 +122,7 @@ impl EngineManager {
             inner: Arc::new(Mutex::new(EngineInner {
                 state: "stopped".to_string(),
                 pid: None,
+                port: 8081,
                 url: "http://127.0.0.1:8081".to_string(),
                 started_at: None,
             })),
@@ -117,6 +203,7 @@ impl EngineManager {
             let mut g = self.inner.lock().await;
             g.state = "starting".to_string();
             g.pid = pid;
+            g.port = port;
             g.url = url.clone();
             g.started_at = Some(Instant::now());
         }
@@ -254,14 +341,10 @@ impl EngineManager {
     }
 
     pub async fn stop(&self, app: &AppHandle) {
-        let pid_opt = {
+        let (pid_opt, port) = {
             let mut g = self.inner.lock().await;
-            if g.pid.is_none() {
-                g.state = "stopped".to_string();
-                return;
-            }
             g.state = "stopping".to_string();
-            g.pid
+            (g.pid, g.port)
         };
         self.emit_status(app).await;
         if let Some(pid) = pid_opt {
@@ -269,20 +352,64 @@ impl EngineManager {
                 "engine-log",
                 format!("[Launcher] 正在停止进程树 (PID={})...", pid),
             );
-            let _ = std::process::Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+            kill_tree(pid);
         }
+        let orphan = tokio::task::spawn_blocking(move || cleanup_port_service(port))
+            .await
+            .ok()
+            .flatten();
+        if let Some(root) = orphan {
+            let _ = app.emit(
+                "engine-log",
+                format!("[Launcher] 已清理端口 {} 上遗留的 Basalt 服务 (PID={})", port, root),
+            );
+        }
+        {
+            let mut g = self.inner.lock().await;
+            g.state = "stopped".to_string();
+            g.pid = None;
+            g.started_at = None;
+        }
+        self.emit_status(app).await;
     }
 
     pub fn stop_blocking(&self) {
-        if let Ok(g) = self.inner.try_lock() {
-            if let Some(pid) = g.pid {
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/F", "/T", "/PID", &pid.to_string()])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+        let (pid_opt, port) = if let Ok(g) = self.inner.try_lock() {
+            (g.pid, g.port)
+        } else {
+            return;
+        };
+        if let Some(pid) = pid_opt {
+            kill_tree(pid);
+        }
+        cleanup_port_service(port);
+    }
+
+    /// On launcher startup, detect a Basalt service that is still running on
+    /// the configured port (left over from a previous launcher session) and
+    /// adopt it so the UI shows "running" and "exit" can stop it.
+    pub async fn adopt_existing(&self, port: u16) {
+        let (state, pid) = {
+            let g = self.inner.lock().await;
+            (g.state.clone(), g.pid)
+        };
+        if pid.is_some() || state != "stopped" {
+            return;
+        }
+        let found = tokio::task::spawn_blocking(move || {
+            let lpid = pid_listening_on(port)?;
+            service_root_pid(lpid)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(root) = found {
+            let mut g = self.inner.lock().await;
+            if g.pid.is_none() && g.state == "stopped" {
+                g.state = "running".to_string();
+                g.pid = Some(root);
+                g.port = port;
+                g.started_at = Some(Instant::now());
             }
         }
     }

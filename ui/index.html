@@ -631,6 +631,18 @@
                 </div>
                 <label class="fluent-switch"><input id="set-auto-open" type="checkbox" /><span class="slider"></span></label>
               </div>
+
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">关闭按钮 (X) 行为</div>
+                  <div class="caption">询问 / 最小化后台驻留（服务继续运行） / 直接退出并停止模型服务</div>
+                </div>
+                <select id="set-close-action" class="select select-mid">
+                  <option value="ask">每次询问</option>
+                  <option value="minimize">最小化</option>
+                  <option value="exit">直接退出</option>
+                </select>
+              </div>
             </div>
           </div>
 
@@ -663,6 +675,24 @@
           </div>
         </section>
       </main>
+    </div>
+  </div>
+
+  <!-- Save Custom Preset Modal -->
+  <!-- Close Choice Modal -->
+  <div id="close-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-title">关闭 Basalt Launcher？</div>
+      <div class="caption">最小化：窗口收进后台，本地模型服务继续运行；退出：同时停止本地模型服务。</div>
+      <label class="mt-8" style="display:flex;align-items:center;gap:8px;cursor:pointer;padding:2px 0">
+        <input id="close-remember" type="checkbox" checked />
+        <span class="caption">记住我的选择（之后可在「设置」里改）</span>
+      </label>
+      <div class="row-actions" style="justify-content:flex-end;margin-top:14px">
+        <button id="close-cancel" class="btn btn-secondary">取消</button>
+        <button id="close-minimize" class="btn btn-primary">最小化</button>
+        <button id="close-exit" class="btn btn-danger">退出并停止服务</button>
+      </div>
     </div>
   </div>
 

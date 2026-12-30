@@ -647,6 +647,7 @@ function populateSettings(s, sysProxy) {
   $("set-theme").value = s.theme_mode;
   $("set-mica").checked = Boolean(s.mica_enabled);
   $("set-auto-open").checked = Boolean(s.auto_open_webui);
+  $("set-close-action").value = s.close_action || "ask";
   $("set-proxy-mode").value = s.proxy_mode;
   $("set-custom-proxy").value = s.custom_proxy;
   $("set-custom-proxy").disabled = s.proxy_mode !== "custom";
@@ -715,6 +716,7 @@ async function saveSettingsNow() {
     theme_mode: $("set-theme").value,
     mica_enabled: $("set-mica").checked,
     auto_open_webui: $("set-auto-open").checked,
+    close_action: $("set-close-action").value,
     proxy_mode: $("set-proxy-mode").value,
     custom_proxy: $("set-custom-proxy").value.trim(),
     hf_xet_concurrency: Number($("set-xet-conc").value) || 16,
@@ -738,6 +740,27 @@ async function bootstrap() {
   $("win-min").addEventListener("click", () => win.minimize());
   $("win-max").addEventListener("click", () => win.toggleMaximize());
   $("win-close").addEventListener("click", () => win.close());
+
+  // Close-choice modal: Rust intercepts X per close_action and emits "close-requested" in ask mode
+  const hideCloseModal = () => $("close-modal").classList.add("hidden");
+  async function rememberCloseAction(action) {
+    if ($("close-remember").checked) {
+      appSettings = { ...appSettings, close_action: action };
+      try { await invoke("set_close_action", { action }); } catch (e) { /* ignore */ }
+    }
+  }
+  $("close-cancel").addEventListener("click", hideCloseModal);
+  $("close-minimize").addEventListener("click", async () => {
+    hideCloseModal();
+    await rememberCloseAction("minimize");
+    win.minimize();
+  });
+  $("close-exit").addEventListener("click", async () => {
+    hideCloseModal();
+    await rememberCloseAction("exit");
+    try { await invoke("exit_app"); } catch (e) { /* app is exiting */ }
+  });
+  listen("close-requested", () => $("close-modal").classList.remove("hidden"));
   $("nav-toggle-btn").addEventListener("click", () => $("sidebar").classList.toggle("collapsed"));
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => switchPage(btn.dataset.page));
@@ -1103,6 +1126,7 @@ async function bootstrap() {
   $("set-theme").addEventListener("change", saveSettingsNow);
   $("set-mica").addEventListener("change", saveSettingsNow);
   $("set-auto-open").addEventListener("change", saveSettingsNow);
+  $("set-close-action").addEventListener("change", saveSettingsNow);
   $("set-proxy-mode").addEventListener("change", saveSettingsNow);
   $("set-custom-proxy").addEventListener("change", saveSettingsNow);
   $("set-xet-conc").addEventListener("change", saveSettingsNow);

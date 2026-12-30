@@ -48,6 +48,7 @@ async fn get_init_bundle(state: State<'_, AppState>) -> Result<InitBundle, Strin
     let serve_cfg = BasaltServeConfig::load_from_dir(&settings.basalt_dir);
     let models = scan_basalt_models(&settings.basalt_dir);
     let health = check_basalt_environment(&settings.basalt_dir);
+    state.engine.adopt_existing(serve_cfg.port).await;
     let engine_status = state.engine.status().await;
     Ok(InitBundle {
         settings,
@@ -280,6 +281,24 @@ async fn check_update(
     check_branch_update(branch, proxy).await
 }
 
+#[tauri::command]
+async fn exit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.engine.stop(&app).await;
+    state.downloader.cancel().await;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_close_action(state: State<'_, AppState>, action: String) -> Result<(), String> {
+    let mut g = state.settings.blocking_lock();
+    g.close_action = match action.as_str() {
+        "minimize" | "exit" => action,
+        _ => "ask".to_string(),
+    };
+    g.save()
+}
+
 fn main() {
     let settings = Arc::new(Mutex::new(LauncherSettings::load()));
     let engine = EngineManager::new();
@@ -293,6 +312,13 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .manage(state)
         .setup(move |app| {
             if let Some(win) = app.get_webview_window("main") {
@@ -308,10 +334,33 @@ fn main() {
 
                 let eng_close = engine.clone();
                 let dl_close = downloader.clone();
+                let settings_evt = settings.clone();
+                let app_evt = app.handle().clone();
                 win.on_window_event(move |event| {
-                    if let WindowEvent::Destroyed = event {
-                        eng_close.stop_blocking();
-                        dl_close.cancel_blocking();
+                    match event {
+                        WindowEvent::CloseRequested { api, .. } => {
+                            let action = settings_evt.blocking_lock().close_action.clone();
+                            match action.as_str() {
+                                "minimize" => {
+                                    api.prevent_close();
+                                    if let Some(w) = app_evt.get_webview_window("main") {
+                                        let _ = w.minimize();
+                                    }
+                                }
+                                "exit" => {
+                                    // allow close; Destroyed stops engine
+                                }
+                                _ => {
+                                    api.prevent_close();
+                                    let _ = app_evt.emit("close-requested", ());
+                                }
+                            }
+                        }
+                        WindowEvent::Destroyed => {
+                            eng_close.stop_blocking();
+                            dl_close.cancel_blocking();
+                        }
+                        _ => {}
                     }
                 });
             }
@@ -356,6 +405,8 @@ fn main() {
             start_model_download,
             cancel_model_download,
             check_update,
+            exit_app,
+            set_close_action,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Basalt Launcher");
