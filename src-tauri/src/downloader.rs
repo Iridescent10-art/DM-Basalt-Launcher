@@ -73,6 +73,7 @@ pub async fn fetch_hf_repo_files(
     repo_id: String,
     models_dir: String,
     proxy: String,
+    endpoint: String,
 ) -> Result<Vec<RemoteBasaltFile>, String> {
     let repo = repo_id.trim();
     if repo.is_empty() || !repo.contains('/') {
@@ -86,7 +87,11 @@ pub async fn fetch_hf_repo_files(
         builder = builder.proxy(p);
     }
     let client = builder.build().map_err(|e| e.to_string())?;
-    let url = format!("https://huggingface.co/api/models/{}/tree/main", repo);
+    let url = format!(
+        "{}/api/models/{}/tree/main",
+        endpoint.trim().trim_end_matches('/'),
+        repo
+    );
     let resp = client
         .get(&url)
         .send()
@@ -169,6 +174,7 @@ pub async fn start_xet_download(
     proxy: String,
     concurrency: u32,
     cache_gb: u32,
+    endpoint: String,
 ) -> Result<(), String> {
     if filenames.is_empty() {
         return Err("请至少勾选一个 .basalt 文件".to_string());
@@ -215,6 +221,9 @@ pub async fn start_xet_download(
     if !proxy.trim().is_empty() {
         cmd.env("HTTP_PROXY", proxy.trim());
         cmd.env("HTTPS_PROXY", proxy.trim());
+    }
+    if !endpoint.trim().is_empty() {
+        cmd.env("HF_ENDPOINT", endpoint.trim());
     }
 
     let mut child = cmd

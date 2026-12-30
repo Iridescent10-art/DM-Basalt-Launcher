@@ -567,21 +567,69 @@ function renderModelsTable() {
         renderModelsTable();
         return;
       }
-      modelUninstallArmed = null;
-      try {
-        const msg = await invoke("uninstall_model", { path: m.full_path });
-        showToast("卸载完成", msg, "success", 4000);
-      } catch (e) {
-        showToast("卸载失败", String(e), "error", 5000);
-      }
-      try {
-        localModels = await invoke("refresh_models");
+      await doUninstallModel(m.full_path);
+    });
+    tbody.appendChild(tr);
+  }
+  renderInstalledModels();
+}
+
+async function doUninstallModel(fullPath) {
+  modelUninstallArmed = null;
+  try {
+    const msg = await invoke("uninstall_model", { path: fullPath });
+    showToast("卸载完成", msg, "success", 4000);
+  } catch (e) {
+    showToast("卸载失败", String(e), "error", 5000);
+  }
+  try {
+    localModels = await invoke("refresh_models");
+    renderModelsTable();
+    renderHome();
+    renderAgentHub();
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+// 模型下载页：显示已安装模型与模型位置
+function renderInstalledModels() {
+  const table = $("dl-installed-table");
+  if (!table) return;
+  const tbody = table.querySelector("tbody");
+  tbody.innerHTML = "";
+  const baseDir = (appSettings?.basalt_dir || "").replace(/[\\/]+$/, "");
+  const customDir = (appSettings?.models_dir || "").trim();
+  const appDir = customDir || (baseDir ? baseDir + "\\models" : "");
+  $("dl-installed-dir").textContent = `模型位置: ${appDir}`;
+  const curName = (serveCfg?.model || "").split(/[\\/]/).pop()?.toLowerCase() || "";
+  if (!localModels.length) {
+    $("dl-installed-empty").textContent = "当前没有已安装的模型。";
+    return;
+  }
+  $("dl-installed-empty").textContent = customDir
+    ? `共 ${localModels.length} 个已安装模型（底座 models/ 与自定义模型目录 ${customDir} 合并显示）`
+    : `共 ${localModels.length} 个已安装模型`;
+  for (const m of localModels) {
+    const inUse = m.filename.toLowerCase() === curName;
+    const armed = modelUninstallArmed === m.full_path;
+    const dir = (m.full_path || "").replace(/[\\/][^\\/]+$/, "");
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>${m.filename}</td>
+      <td>${m.size_gib.toFixed(2)} GiB</td>
+      <td class="mono-text" title="${(m.full_path || "").replace(/"/g, "&quot;")}">${dir}</td>
+      <td>${inUse ? "当前配置在用" : "已安装"}</td>
+      <td><button class="btn ${armed ? "btn-primary" : "btn-secondary"} btn-sm btn-uninstall-model2">${armed ? (inUse ? "再次点击确认(配置在用)" : "再次点击确认") : "卸载"}</button></td>
+    `;
+    tr.querySelector(".btn-uninstall-model2").addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (modelUninstallArmed !== m.full_path) {
+        modelUninstallArmed = m.full_path;
         renderModelsTable();
-        renderHome();
-        renderAgentHub();
-      } catch (e) {
-        /* ignore */
+        return;
       }
+      await doUninstallModel(m.full_path);
     });
     tbody.appendChild(tr);
   }
@@ -760,6 +808,10 @@ function populateSettings(s, sysProxy) {
   $("set-basalt-dir").value = s.basalt_dir;
   $("base-deploy-dir").value = s.deploy_root || "";
   $("dl-models-dir").value = s.models_dir || "";
+  const mirrorEp = s.hf_mirror || "";
+  $("dl-mirror-input").value = mirrorEp || "https://huggingface.co";
+  $("dl-mirror-preset").value =
+    mirrorEp === "" ? "https://huggingface.co" : mirrorEp === "https://hf-mirror.com" ? "https://hf-mirror.com" : "custom";
   $("set-engine-branch").value = s.engine_branch || "auto";
   $("set-theme").value = s.theme_mode;
   $("set-mica").checked = Boolean(s.mica_enabled);
@@ -1397,6 +1449,62 @@ async function bootstrap() {
     await applyModelsDir();
   });
   $("dl-models-dir").addEventListener("change", applyModelsDir);
+
+  // ===== 下载镜像源 / 打开原生页面 =====
+  async function persistMirror(v) {
+    await persistPaths({ hf_mirror: v });
+    $("dl-status-text").textContent = `镜像源已更新为 ${v || "https://huggingface.co"}，重新「拉取文件列表」后生效`;
+    showToast("已更新下载镜像源", v || "https://huggingface.co", "success", 2200);
+  }
+  $("dl-mirror-preset").addEventListener("change", async () => {
+    const v = $("dl-mirror-preset").value;
+    if (v === "custom") {
+      $("dl-mirror-input").focus();
+      return;
+    }
+    $("dl-mirror-input").value = v;
+    await persistMirror(v === "https://huggingface.co" ? "" : v);
+  });
+  $("dl-mirror-input").addEventListener("change", async () => {
+    let v = $("dl-mirror-input").value.trim().replace(/\/+$/, "");
+    if (v === "https://huggingface.co") v = "";
+    $("dl-mirror-preset").value =
+      v === "" ? "https://huggingface.co" : v === "https://hf-mirror.com" ? "https://hf-mirror.com" : "custom";
+    await persistMirror(v);
+  });
+  $("btn-open-repo").addEventListener("click", async () => {
+    const repo = $("dl-repo-input").value.trim();
+    if (!repo) {
+      showToast("未填写仓库", "请先填写 Hugging Face 仓库 ID", "warn");
+      return;
+    }
+    try {
+      await invoke("open_external", { target: `https://huggingface.co/${repo}` });
+    } catch (e) {
+      showToast("打开失败", String(e), "error");
+    }
+  });
+  $("btn-open-base-rel").addEventListener("click", async () => {
+    let branch = $("base-branch").value;
+    if (branch === "auto") {
+      const arch = lastHwSnap?.gpu_arch || "other";
+      branch = arch === "blackwell" ? "official" : arch === "ampere" ? "ampere" : "ada";
+    }
+    const meta = branchesMeta.find((b) => b.id === branch);
+    const repo = meta?.repo || "KurrynDev13/Basalt-Ada";
+    try {
+      await invoke("open_external", { target: `https://github.com/${repo}/releases` });
+    } catch (e) {
+      showToast("打开失败", String(e), "error");
+    }
+  });
+  $("btn-open-models-dir2").addEventListener("click", async () => {
+    try {
+      await invoke("open_models_folder");
+    } catch (e) {
+      showToast("打开目录失败", String(e), "error");
+    }
+  });
 
   // Initial load
   const bundle = await invoke("get_init_bundle");

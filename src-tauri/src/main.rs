@@ -11,8 +11,8 @@ mod updater;
 use agent_probe::{probe_protocols, test_model_chat, ModelTestResult, ProtocolProbeResult};
 use config::{
     check_basalt_environment, detect_lan_ipv4, detect_windows_proxy, effective_models_dir,
-    scan_basalt_models, BasaltServeConfig, CustomPreset, EnvHealth, LauncherSettings,
-    ModelEntryInfo,
+    hf_endpoint, scan_basalt_models, BasaltServeConfig, CustomPreset, EnvHealth,
+    LauncherSettings, ModelEntryInfo,
 };
 use deployer::{deploy_base as run_deploy_base, DeployReport};
 use downloader::{fetch_hf_repo_files, start_xet_download, DownloadManager, RemoteBasaltFile};
@@ -258,7 +258,13 @@ async fn list_hf_files(
     let settings = state.settings.lock().await.clone();
     let proxy = settings.effective_proxy();
     let mdir = effective_models_dir(&settings.basalt_dir, &settings.models_dir);
-    fetch_hf_repo_files(repo_id, mdir.to_string_lossy().to_string(), proxy).await
+    fetch_hf_repo_files(
+        repo_id,
+        mdir.to_string_lossy().to_string(),
+        proxy,
+        hf_endpoint(&settings.hf_mirror),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -279,6 +285,7 @@ async fn start_model_download(
         settings.effective_proxy(),
         settings.hf_xet_concurrency,
         settings.hf_xet_cache_gb,
+        hf_endpoint(&settings.hf_mirror),
     )
     .await
 }

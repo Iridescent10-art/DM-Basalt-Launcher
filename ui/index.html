@@ -489,8 +489,8 @@
         <section id="page-download" class="page">
           <div class="page-header">
             <div>
-              <h1>高速模型下载 (原生 hf_xet)</h1>
-              <p class="subtitle">绕过 HTTP 桥接限速，使用 Hugging Face 原生 Xet 分块并发下载与跨文件去重，自动写入 models/</p>
+              <h1>模型下载</h1>
+              <p class="subtitle">使用 Hugging Face 原生 Xet 分块并发下载；支持配置镜像源与自定义模型目录</p>
             </div>
           </div>
 
@@ -504,6 +504,7 @@
                   <option value="ada">Basalt-Ada (KurrynDev13 · RTX 40 系)</option>
                   <option value="ampere">Basalt-Ampere (dunkman · RTX 30 系)</option>
                 </select>
+                <button id="btn-open-base-rel" class="btn btn-secondary btn-sm">打开发布页</button>
                 <button id="btn-deploy-base" class="btn btn-primary btn-sm">一键部署底座</button>
                 <button id="btn-cancel-base" class="btn btn-secondary btn-sm" disabled>取消</button>
               </div>
@@ -547,6 +548,15 @@
 
           <div class="card stack-card">
             <div class="inline-group">
+              <span class="caption nowrap">下载镜像源:</span>
+              <select id="dl-mirror-preset" class="select select-mid">
+                <option value="https://huggingface.co">官方 huggingface.co</option>
+                <option value="https://hf-mirror.com">hf-mirror.com（国内镜像）</option>
+                <option value="custom">自定义…</option>
+              </select>
+              <input id="dl-mirror-input" type="text" class="input" placeholder="留空 = https://huggingface.co" />
+            </div>
+            <div class="inline-group">
               <span class="caption nowrap">模型保存目录:</span>
               <input id="dl-models-dir" type="text" class="input" placeholder="留空 = 当前底座 models/ 目录；自定义后模型列表合并显示两处" />
               <button id="btn-browse-models-dir" class="btn btn-secondary btn-sm nowrap">浏览</button>
@@ -563,6 +573,7 @@
             <div class="inline-group">
               <input id="dl-repo-input" type="text" class="input" value="svpak/Qwen4-35B-A3B-Uncensored-STQ-12GB-16GB-Basalt" />
               <button id="btn-fetch-repo" class="btn btn-primary">拉取文件列表</button>
+              <button id="btn-open-repo" class="btn btn-secondary">打开模型页</button>
             </div>
           </div>
 
@@ -589,6 +600,31 @@
             </div>
             <div id="dl-progress-bar" class="indeterminate-bar hidden"></div>
             <div id="dl-status-text" class="caption mt-8">点击「拉取文件列表」后勾选多个文件即可原生 Xet 并发拉取</div>
+          </div>
+
+          <div class="card header-card">
+            <div class="card-header-row">
+              <span>已安装模型</span>
+              <div class="row-actions">
+                <span id="dl-installed-dir" class="caption mono-text"></span>
+                <button id="btn-open-models-dir2" class="btn btn-secondary btn-sm">打开目录</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="fluent-table" id="dl-installed-table">
+                <thead>
+                  <tr>
+                    <th>模型文件</th>
+                    <th>体积</th>
+                    <th>位置</th>
+                    <th>状态</th>
+                    <th style="width:110px">操作</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div id="dl-installed-empty" class="caption mt-8"></div>
           </div>
 
           <div class="card header-card">

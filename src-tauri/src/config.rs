@@ -201,6 +201,7 @@ pub struct LauncherSettings {
     pub basalt_dir: String,
     pub deploy_root: String,   // 自定义底座部署根目录（空 = 自动：当前底座同级 basalt-engines/）
     pub models_dir: String,    // 自定义模型目录（空 = 当前底座 models/）
+    pub hf_mirror: String,     // Hugging Face 镜像端点（空 = 官方 https://huggingface.co）
     pub engine_branch: String, // auto | official | ada | ampere
     pub theme_mode: String,    // auto | light | dark
     pub accent_color: String,
@@ -222,6 +223,7 @@ impl Default for LauncherSettings {
             basalt_dir: auto_detect_basalt_dir(),
             deploy_root: String::new(),
             models_dir: String::new(),
+            hf_mirror: String::new(),
             engine_branch: "auto".to_string(),
             theme_mode: "dark".to_string(),
             accent_color: "#0078D4".to_string(),
@@ -309,6 +311,18 @@ pub fn effective_models_dir(basalt_dir: &str, custom: &str) -> PathBuf {
         Path::new(basalt_dir).join("models")
     } else {
         PathBuf::from(c)
+    }
+}
+
+/// Hugging Face 端点：空 = 官方；允许只填域名（自动补 https://）。
+pub fn hf_endpoint(mirror: &str) -> String {
+    let c = mirror.trim().trim_end_matches('/');
+    if c.is_empty() {
+        "https://huggingface.co".to_string()
+    } else if c.starts_with("http://") || c.starts_with("https://") {
+        c.to_string()
+    } else {
+        format!("https://{}", c)
     }
 }
 
