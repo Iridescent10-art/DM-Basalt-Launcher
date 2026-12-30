@@ -15,10 +15,12 @@
 
 ## 使用方法
 
-1. 下载 Release 包（或自行编译）后，保持 `DM-Basalt-Launcher.exe` 与 `WebView2Loader.dll` 在同一目录。
+1. 下载 Release 的 `DM-Basalt-Launcher.exe`（或 zip 解压）即可——**单文件即可运行**，无需额外的 `WebView2Loader.dll`。
 2. 双击运行 `DM-Basalt-Launcher.exe`。
 3. 首次启动会自动探测 Basalt 引擎目录，也可在「引擎与设置」中手动浏览选择，或在「模型下载」页点击「一键部署底座」自动安装。
 4. 模型下载需安装 [uv](https://docs.astral.sh/uv/)；需要代理时可在设置中选择系统代理 / 自定义代理。
+
+> 说明：程序使用 GNU/gnullvm 工具链构建，`webview2-com-sys` 已 vendor 到 `src-tauri/vendor/`，WebView2Loader.dll 内嵌在 exe 中、首次运行时释放到 `%TEMP%\DM-Basalt-Launcher\` 动态加载，因此发布物是真正的单文件 exe。系统仍需安装 Microsoft Edge WebView2 Runtime（Win11 自带）。
 
 ## 从源码构建
 

@@ -7,7 +7,6 @@ $zipPath = Join-Path $distRoot "DM-Basalt-Launcher-v2.0-win-x64.zip"
 
 $relDir = Join-Path $root "src-tauri\target\release"
 $exeSrc = Join-Path $relDir "basalt-ada-launcher.exe"
-$dllSrc = Join-Path $relDir "WebView2Loader.dll"
 
 if (!(Test-Path $exeSrc)) { throw "Release EXE not found at $exeSrc. Run cargo build --release first." }
 if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
@@ -15,7 +14,6 @@ if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 Copy-Item $exeSrc (Join-Path $stageDir "DM-Basalt-Launcher.exe") -Force
-if (Test-Path $dllSrc) { Copy-Item $dllSrc (Join-Path $stageDir "WebView2Loader.dll") -Force }
 Copy-Item (Join-Path $root "README.md") (Join-Path $stageDir "README.md") -Force
 
 # Verify NO personal settings or local usernames leaked into stage
