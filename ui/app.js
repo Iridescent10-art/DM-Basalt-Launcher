@@ -1,0 +1,1196 @@
+// Basalt Launcher v2.0 (Tauri v2 · Win11 Fluent · Universal 30/40/50 Series)
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+const { getCurrentWindow } = window.__TAURI__.window;
+const dialog = window.__TAURI__.dialog;
+
+let appSettings = null;
+let serveCfg = null;
+let localModels = [];
+let branchesMeta = [];
+let lanIp = "127.0.0.1";
+let lastHwSnap = null;
+let lastPresetTierKey = "";
+let engineStatus = { state: "stopped", pid: null, url: "http://127.0.0.1:8081", uptime_secs: 0 };
+let latestReleaseUrl = "https://github.com/jesdga95/basalt/releases";
+let dlActive = false;
+let logLines = [];
+
+// Agent Hub state
+let activeProto = "openai"; // openai | responses | anthropic
+let activeHostScope = "local"; // local | lan
+let activeSnippet = "codex"; // codex | json | claude | python | curl
+let keyRevealed = false;
+
+const $ = (id) => document.getElementById(id);
+
+function showToast(title, msg, kind = "info", ms = 3000) {
+  const box = $("toast-container");
+  const el = document.createElement("div");
+  el.className = `toast toast-${kind}`;
+  el.innerHTML = `<div class="toast-title"></div><div class="toast-msg"></div>`;
+  el.querySelector(".toast-title").textContent = title;
+  el.querySelector(".toast-msg").textContent = msg;
+  box.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transition = "opacity 0.2s";
+    setTimeout(() => el.remove(), 220);
+  }, ms);
+}
+
+async function copyText(text, label = "内容") {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(`已复制${label}`, text.length > 90 ? text.slice(0, 90) + "..." : text, "success", 2200);
+  } catch (e) {
+    showToast("复制失败", String(e), "error");
+  }
+}
+
+function applyTheme(mode, accent, mica) {
+  let eff = mode;
+  if (mode === "auto") {
+    eff = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  document.documentElement.setAttribute("data-theme", eff);
+  if (accent) {
+    document.documentElement.style.setProperty("--accent", accent);
+    const hex = accent.replace("#", "");
+    if (hex.length === 6) {
+      const r = parseInt(hex.slice(0, 2), 16) / 255;
+      const g = parseInt(hex.slice(2, 4), 16) / 255;
+      const b = parseInt(hex.slice(4, 6), 16) / 255;
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      document.documentElement.style.setProperty("--accent-text", lum > 0.62 ? "#0D1117" : "#FFFFFF");
+    }
+  }
+  $("app").classList.toggle("mica-on", Boolean(mica));
+  document.querySelectorAll(".swatch").forEach((b) => {
+    b.classList.toggle("active", b.dataset.color.toLowerCase() === (accent || "").toLowerCase());
+  });
+}
+
+function switchPage(pageId) {
+  document.querySelectorAll(".nav-item").forEach((b) => {
+    b.classList.toggle("active", b.dataset.page === pageId);
+  });
+  document.querySelectorAll(".page").forEach((p) => {
+    p.classList.toggle("active", p.id === `page-${pageId}`);
+  });
+  if (pageId === "agent") renderAgentHub();
+}
+
+function resolveEffectiveBranch() {
+  const chosen = appSettings?.engine_branch || "auto";
+  if (chosen !== "auto") return chosen;
+  const arch = lastHwSnap?.gpu_arch || "other";
+  if (arch === "blackwell") return "official";
+  if (arch === "ampere") return "ampere";
+  return "ada";
+}
+
+function getBranchLabel(branchId) {
+  const found = branchesMeta.find((b) => b.id === branchId);
+  return found ? found.label : { official: "官方 Basalt", ada: "Basalt-Ada", ampere: "Basalt-Ampere" }[branchId] || "Basalt";
+}
+
+function getSmartPresets(vramGiB, ramGiB) {
+  const highRam = ramGiB >= 46;
+  const lowRam = ramGiB > 0 && ramGiB < 22;
+
+  if (vramGiB > 0 && vramGiB < 10) {
+    return [
+      {
+        id: "t8_fast",
+        title: "轻量流畅 32K (2.00 bpw)",
+        desc: "6–8GB 显存起步 · k8v4 省显存 · 适合日常问答与低内存设备",
+        matchToken: "2.000bpw",
+        overrides: {
+          kv: "k8v4", kv_resident: "0", max_context: 32768, max_running: 1,
+          ple_io: "direct", vision: "off", drafter: "mtp",
+          vram_reserve_mib: 350, ram_reserve_mib: lowRam ? 2048 : 3072, checkpoint_pool_mib: 128,
+        },
+      },
+      {
+        id: "t8_bal",
+        title: highRam ? "均衡推荐 128K (2.50 bpw)" : "均衡推荐 64K (2.50 bpw)",
+        desc: "8GB 显存主力档 · k8v4 + 内存协同 · 兼顾质量与速度",
+        matchToken: "2.500bpw",
+        overrides: {
+          kv: "k8v4", kv_resident: "0", max_context: highRam ? 131072 : 65536, max_running: 1,
+          ple_io: "direct", vision: "off", drafter: "mtp",
+          vram_reserve_mib: 350, ram_reserve_mib: lowRam ? 2048 : 4096, checkpoint_pool_mib: 256,
+        },
+      },
+      {
+        id: "t8_hq",
+        title: "高画质越级 32K (2.75 bpw)",
+        desc: highRam ? "8GB 显存 + 大内存协同 · 更高推理精度" : "8GB 显存 + ≥32GB 内存推荐 · 更稳长逻辑",
+        matchToken: "2.750bpw",
+        overrides: {
+          kv: "k8v4", kv_resident: "20480", max_context: 32768, max_running: 1,
+          ple_io: "direct", vision: "dynamic", drafter: "",
+          vram_reserve_mib: 350, ram_reserve_mib: 4096, checkpoint_pool_mib: 256,
+        },
+      },
+    ];
+  }
+
+  if (vramGiB >= 22) {
+    return [
+      {
+        id: "t24_max",
+        title: "满血全显存 256K (4.00 bpw)",
+        desc: "24GB+ 全专家常驻显存 · int8 KV · 近无损 BF16 精度",
+        matchToken: "4.000bpw",
+        overrides: {
+          kv: "int8", kv_resident: "0", max_context: 262144, max_running: 1,
+          ple_io: highRam ? "ram" : "direct", vision: "dynamic", drafter: "",
+          vram_reserve_mib: 400, ram_reserve_mib: 2048, checkpoint_pool_mib: 512,
+        },
+      },
+      {
+        id: "t24_fp16",
+        title: "无损 KV 128K (4.00 bpw)",
+        desc: "fp16 无损 KV Cache + 动态视觉 · 极限精度推理",
+        matchToken: "4.000bpw",
+        overrides: {
+          kv: "fp16", kv_resident: "0", max_context: 131072, max_running: 1,
+          ple_io: "direct", vision: "dynamic", drafter: "",
+          vram_reserve_mib: 400, ram_reserve_mib: 2048, checkpoint_pool_mib: 512,
+        },
+      },
+      {
+        id: "t24_multi",
+        title: "双并发 Agent 128K (4.00 bpw)",
+        desc: "max-running = 2 · 适合多 Agent 或多人同时调用",
+        matchToken: "4.000bpw",
+        overrides: {
+          kv: "int8", kv_resident: "0", max_context: 131072, max_running: 2,
+          ple_io: "direct", vision: "dynamic", drafter: "",
+          vram_reserve_mib: 400, ram_reserve_mib: 2048, checkpoint_pool_mib: 512,
+        },
+      },
+    ];
+  }
+
+  if (vramGiB >= 15) {
+    return [
+      {
+        id: "t16_fast",
+        title: "全显存极速 256K (3.00 bpw)",
+        desc: "16GB 显存 100% 专家常驻 · int8 KV · 超长上下文零溢出",
+        matchToken: "3.000bpw",
+        overrides: {
+          kv: "int8", kv_resident: "0", max_context: 262144, max_running: 1,
+          ple_io: "direct", vision: "dynamic", drafter: "",
+          vram_reserve_mib: 350, ram_reserve_mib: 2048, checkpoint_pool_mib: 256,
+        },
+      },
+      {
+        id: "t16_hq",
+        title: "近无损旗舰 128K (4.00 bpw)",
+        desc: highRam ? "16GB 显存 + 大内存 · ~97% 热专家命中 · KLD ~0.07" : "16GB 显存 + ≥32GB 内存 · 高精度主力",
+        matchToken: "4.000bpw",
+        overrides: {
+          kv: "int8", kv_resident: "0", max_context: 131072, max_running: 1,
+          ple_io: "direct", vision: "dynamic", drafter: "",
+          vram_reserve_mib: 350, ram_reserve_mib: 3072, checkpoint_pool_mib: 256,
+        },
+      },
+      {
+        id: "t16_ctx",
+        title: "超长上下文 256K (4.00 bpw)",
+        desc: "k8v4 省显存混合 KV · 兼顾 4.00 bpw 精度与 256K 容量",
+        matchToken: "4.000bpw",
+        overrides: {
+          kv: "k8v4", kv_resident: "0", max_context: 262144, max_running: 1,
+          ple_io: "direct", vision: "dynamic", drafter: "",
+          vram_reserve_mib: 350, ram_reserve_mib: 4096, checkpoint_pool_mib: 256,
+        },
+      },
+    ];
+  }
+
+  // 10-14 GB tier & universal fallback
+  return [
+    {
+      id: "t12_fast",
+      title: "极速长上下文 128K (2.75 bpw)",
+      desc: "12GB 显存甜点档 · int8 KV · 高显存命中 · 适合高频长对话",
+      matchToken: "2.750bpw",
+      overrides: {
+        kv: "int8", kv_resident: "0", max_context: 131072, max_running: 1,
+        ple_io: "direct", vision: "off", drafter: "",
+        vram_reserve_mib: 350, ram_reserve_mib: 2048, checkpoint_pool_mib: 256,
+      },
+    },
+    {
+      id: "t12_bal",
+      title: "均衡推荐 64K (3.00 bpw)",
+      desc: "更高精度 + 流畅速度 · k8v4 省显存 KV · 兼顾推理质量",
+      matchToken: "3.000bpw",
+      overrides: {
+        kv: "k8v4", kv_resident: "0", max_context: 65536, max_running: 1,
+        ple_io: "direct", vision: "dynamic", drafter: "",
+        vram_reserve_mib: 350, ram_reserve_mib: lowRam ? 2048 : 3072, checkpoint_pool_mib: 256,
+      },
+    },
+    {
+      id: "t12_hq",
+      title: highRam ? "近无损高画质 128K (4.00 bpw)" : "近无损高画质 64K (4.00 bpw)",
+      desc: "KLD ~0.07 近原版 BF16 · 显存 + 内存协同 · 建议 ≥32GB 内存",
+      matchToken: "4.000bpw",
+      overrides: {
+        kv: "int8", kv_resident: "0", max_context: highRam ? 131072 : 65536, max_running: 1,
+        ple_io: "direct", vision: "off", drafter: "",
+        vram_reserve_mib: 350, ram_reserve_mib: lowRam ? 1536 : 2048, checkpoint_pool_mib: 256,
+      },
+    },
+  ];
+}
+
+function estimateModelFit(sizeGib) {
+  // Basalt packs contain ~10.7 GiB PLE table streamed from SSD via --ple-io direct
+  const activeGib = Math.max(4, sizeGib - 10.73);
+  const vramGib = lastHwSnap && lastHwSnap.vram_total_mib > 0 ? lastHwSnap.vram_total_mib / 1024 : 0;
+  const ramGib = lastHwSnap ? lastHwSnap.ram_total_gb : 0;
+  if (vramGib <= 0) return { cls: "fit-ram", text: "待识别硬件" };
+  if (activeGib + 2.5 <= vramGib) return { cls: "fit-vram", text: "显存全驻 · 极速" };
+  if (activeGib + 2.5 <= vramGib + Math.max(0, ramGib - 10)) return { cls: "fit-ram", text: "显存+内存协同" };
+  return { cls: "fit-tight", text: "可能溢出 SSD" };
+}
+
+function deriveProviderName(modelPath) {
+  const fname = (modelPath || "").split(/[\\/]/).pop() || "";
+  const cleaned = fname.replace(/\.basalt$/i, "").replace(/-\d+(\.\d+)?bpw.*$/i, "");
+  return cleaned || "Basalt-Local";
+}
+
+function buildBasaltPreviewJson(cfg) {
+  const m = {
+    model: cfg.model,
+    alias: (cfg.alias || "qwen4-uncensored").trim(),
+    gpu: /^\d+$/.test(String(cfg.gpu).trim()) ? Number(cfg.gpu) : cfg.gpu,
+    kv: cfg.kv,
+    "max-context": Number(cfg.max_context),
+    "max-running": Number(cfg.max_running),
+    "ple-io": cfg.ple_io,
+    vision: cfg.vision,
+    "vram-reserve-mib": Number(cfg.vram_reserve_mib),
+    "ram-reserve-mib": Number(cfg.ram_reserve_mib),
+    "checkpoint-pool-mib": Number(cfg.checkpoint_pool_mib),
+  };
+  const kr = String(cfg.kv_resident || "").trim();
+  if (kr && kr !== "0") m["kv-resident"] = /^\d+$/.test(kr) ? Number(kr) : kr;
+  if ((cfg.drafter || "").trim()) m.drafter = cfg.drafter.trim();
+  if ((cfg.reasoning_effort || "").trim()) m["reasoning-effort"] = cfg.reasoning_effort.trim();
+  if ((cfg.expert_profile_save || "").trim()) m["expert-profile-save"] = cfg.expert_profile_save.trim();
+  if (cfg.extra_model_fields) {
+    for (const [k, v] of Object.entries(cfg.extra_model_fields)) {
+      if (!(k in m)) m[k] = v;
+    }
+  }
+  const srv = { port: Number(cfg.port) };
+  if (cfg.host && cfg.host.trim() && cfg.host.trim() !== "127.0.0.1") srv.host = cfg.host.trim();
+  if (cfg.api_key && cfg.api_key.trim()) srv["api-key"] = cfg.api_key.trim();
+  if (cfg.extra_server_fields) {
+    for (const [k, v] of Object.entries(cfg.extra_server_fields)) {
+      if (!(k in srv)) srv[k] = v;
+    }
+  }
+  return { version: 2, models: [m], server: srv };
+}
+
+function getAgentOrigin() {
+  const host = activeHostScope === "lan" && lanIp ? lanIp : "127.0.0.1";
+  const port = serveCfg?.port || 8081;
+  return `http://${host}:${port}`;
+}
+
+function getAgentBaseUrl(proto = activeProto) {
+  const origin = getAgentOrigin();
+  if (proto === "anthropic") return origin;
+  return `${origin}/v1`;
+}
+
+function renderAgentHub() {
+  if (!serveCfg || !appSettings) return;
+  const alias = (serveCfg.alias || "local-model").trim();
+  const pid = ($("agent-provider-id").value || appSettings.provider_id || "custom").trim() || "custom";
+  const pname = $("agent-provider-name").value.trim() || appSettings.provider_name || deriveProviderName(serveCfg.model);
+  if (!$("agent-provider-name").value.trim()) $("agent-provider-name").value = pname;
+  if (!$("agent-provider-id").value.trim()) $("agent-provider-id").value = pid;
+
+  $("pill-codex-model").textContent = alias;
+  $("pill-dsh-model").textContent = alias;
+  $("pill-claude-model").textContent = alias;
+  $("agent-id-hint").innerHTML = `Agent 里按 <code>${pid}/${alias}</code> 选它的模型`;
+  $("lan-tab-btn").textContent = `局域网 ${lanIp}`;
+
+  const baseUrl = getAgentBaseUrl(activeProto);
+  $("agent-base-url").value = baseUrl;
+  const epMap = {
+    openai: `${baseUrl}/chat/completions`,
+    responses: `${baseUrl}/responses`,
+    anthropic: `${baseUrl}/v1/messages`,
+  };
+  $("agent-endpoint-hint").textContent = `完整请求地址: ${epMap[activeProto]}`;
+
+  const rawKey = (serveCfg.api_key || "").trim();
+  const hasKey = rawKey.length > 0;
+  $("agent-key-display").textContent = hasKey
+    ? (keyRevealed ? rawKey : "•".repeat(Math.min(16, Math.max(8, rawKey.length))))
+    : (keyRevealed ? "sk-local (未设密钥，任意值可用)" : "••••••••（免密钥）");
+  $("agent-concurrency-lbl").textContent = `并发 ${serveCfg.max_running || 1}`;
+
+  const running = engineStatus.state === "running";
+  $("agent-key-dot").classList.toggle("on", running);
+  $("agent-account-status").classList.toggle("on", running);
+  $("agent-account-status").textContent = running ? "使用中" : "未启动";
+  $("agent-live-badge").className = `badge ${running ? "badge-running" : engineStatus.state === "starting" ? "badge-starting" : "badge-idle"}`;
+  $("agent-live-badge").textContent = running ? "服务在线" : engineStatus.state === "starting" ? "加载中..." : "未启动";
+
+  // Render snippet
+  const effKey = rawKey || "sk-local";
+  const origin = getAgentOrigin();
+  const snippets = {
+    codex: `[model_providers.${pid}]\nname = "${pname}"\nbase_url = "${origin}/v1"\nwire_api = "responses"\n\n[models]\ndefault = "${alias}"\n# Codex config.toml (~/.codex/config.toml)\n# 环境变量如需要可设: OPENAI_API_KEY=${effKey}`,
+    json: JSON.stringify(
+      {
+        name: pname,
+        id: pid,
+        type: activeProto === "anthropic" ? "anthropic" : "openai",
+        baseURL: baseUrl,
+        apiKey: effKey,
+        models: [alias],
+      },
+      null,
+      2
+    ),
+    claude: `# PowerShell\n$env:ANTHROPIC_BASE_URL="${origin}"\n$env:ANTHROPIC_API_KEY="${effKey}"\n$env:ANTHROPIC_MODEL="${alias}"\nclaude`,
+    python: `from openai import OpenAI\n\nclient = OpenAI(\n    base_url="${origin}/v1",\n    api_key="${effKey}",\n)\nresp = client.chat.completions.create(\n    model="${alias}",\n    messages=[{"role": "user", "content": "你好"}],\n)\nprint(resp.choices[0].message.content)`,
+    curl: `curl ${origin}/v1/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${effKey}" \\\n  -d '{"model":"${alias}","messages":[{"role":"user","content":"你好"}],"max_tokens":128}'`,
+  };
+  $("agent-snippet-box").textContent = snippets[activeSnippet] || snippets.codex;
+}
+
+function renderHome() {
+  if (!serveCfg) return;
+  const fname = serveCfg.model.split(/[\\/]/).pop() || serveCfg.model;
+  $("home-model-name").textContent = fname;
+  const kvStr = serveCfg.kv + (serveCfg.kv_resident && serveCfg.kv_resident !== "0" ? ` (常驻 ${serveCfg.kv_resident})` : "");
+  const draftStr = serveCfg.drafter || "自动 (dmtp)";
+  const profStr = serveCfg.expert_profile_save ? "已启用画像" : "未启用画像";
+  $("home-model-meta").textContent =
+    `KV: ${kvStr}  ·  上下文: ${Number(serveCfg.max_context).toLocaleString()}  ·  PLE: ${serveCfg.ple_io}  ·  投机: ${draftStr}  ·  视觉: ${serveCfg.vision}  ·  ${profStr}`;
+  const host = !serveCfg.host || serveCfg.host === "0.0.0.0" ? "127.0.0.1" : serveCfg.host;
+  $("home-api-hint").textContent = `OpenAI / Responses / Anthropic 接口: http://${host}:${serveCfg.port}/v1   |   别名: ${serveCfg.alias}`;
+  $("home-json-preview").textContent = JSON.stringify(buildBasaltPreviewJson(serveCfg), null, 2);
+
+  const vramGiB = lastHwSnap && lastHwSnap.vram_total_mib > 0 ? lastHwSnap.vram_total_mib / 1024 : 0;
+  const ramGiB = lastHwSnap ? lastHwSnap.ram_total_gb : 0;
+  const gpuLabel = lastHwSnap && lastHwSnap.vram_total_mib > 0
+    ? `${lastHwSnap.gpu_name} · ${Math.round(vramGiB)}GB + ${Math.round(ramGiB)}GB RAM`
+    : "通用显存档位";
+  $("presets-section-label").textContent = `智能硬件场景预设（已适配：${gpuLabel}）`;
+
+  const grid = $("presets-grid");
+  grid.innerHTML = "";
+  for (const p of getSmartPresets(vramGiB, ramGiB)) {
+    const found = localModels.some((m) => m.filename.toLowerCase().includes(p.matchToken.toLowerCase()));
+    const card = document.createElement("div");
+    card.className = "preset-card";
+    card.innerHTML = `
+      <div class="preset-title">${p.title}</div>
+      <div class="preset-desc">${p.desc}</div>
+      <div class="preset-foot">
+        <span class="caption">${found ? "✅ 模型就绪" : "未检测到模型"}</span>
+        <button class="btn btn-secondary btn-sm">应用预设</button>
+      </div>
+    `;
+    card.querySelector("button").addEventListener("click", () => applyPreset(p));
+    grid.appendChild(card);
+  }
+
+  // Custom presets
+  const customs = appSettings?.custom_presets || [];
+  $("custom-presets-wrap").classList.toggle("hidden", customs.length === 0);
+  const cgrid = $("custom-presets-grid");
+  cgrid.innerHTML = "";
+  for (const cp of customs) {
+    const card = document.createElement("div");
+    card.className = "preset-card";
+    const meta = `${cp.kv} · ${Math.round(cp.max_context / 1024)}K · ${(cp.model || "").split(/[\\/]/).pop()}`;
+    card.innerHTML = `
+      <div class="section-row">
+        <div class="preset-title"></div>
+        <button class="preset-del" title="删除此预设">删除</button>
+      </div>
+      <div class="preset-desc"></div>
+      <div class="preset-foot">
+        <span class="caption">${meta}</span>
+        <button class="btn btn-secondary btn-sm apply-cp">应用</button>
+      </div>
+    `;
+    card.querySelector(".preset-title").textContent = cp.title;
+    card.querySelector(".preset-desc").textContent = cp.desc || "用户保存的自定义预设";
+    card.querySelector(".preset-del").addEventListener("click", async () => {
+      appSettings.custom_presets = await invoke("delete_custom_preset", { id: cp.id });
+      renderHome();
+      showToast("已删除预设", cp.title, "info", 1800);
+    });
+    card.querySelector(".apply-cp").addEventListener("click", () => applyCustomPreset(cp));
+    cgrid.appendChild(card);
+  }
+}
+
+function renderModelsTable() {
+  $("cfg-model-count").textContent = `共 ${localModels.length} 个模型`;
+  const tbody = $("models-table").querySelector("tbody");
+  tbody.innerHTML = "";
+  const curName = (serveCfg?.model || "").split(/[\\/]/).pop()?.toLowerCase() || "";
+  for (const m of localModels) {
+    const fit = estimateModelFit(m.size_gib);
+    const tr = document.createElement("tr");
+    if (m.filename.toLowerCase() === curName) tr.classList.add("selected");
+    tr.innerHTML = `
+      <td>${m.filename}</td>
+      <td>${m.bpw_tag}</td>
+      <td>${m.size_gib.toFixed(2)} GiB</td>
+      <td><span class="fit-pill ${fit.cls}">${fit.text}</span></td>
+      <td>${m.has_profile ? "已有 .prof" : "—"}</td>
+    `;
+    tr.addEventListener("click", () => {
+      $("cfg-model").value = m.rel_path;
+      tbody.querySelectorAll("tr").forEach((r) => r.classList.remove("selected"));
+      tr.classList.add("selected");
+    });
+    tbody.appendChild(tr);
+  }
+}
+
+function populateConfigForm(cfg) {
+  $("cfg-model").value = cfg.model || "";
+  $("cfg-alias").value = cfg.alias || "qwen4-uncensored";
+  $("cfg-kv").value = cfg.kv || "int8";
+  $("cfg-kv-resident").value = cfg.kv_resident || "0";
+  $("cfg-ctx").value = cfg.max_context || 131072;
+  $("cfg-max-running").value = cfg.max_running || 1;
+  $("cfg-ple-io").value = cfg.ple_io || "direct";
+  $("cfg-drafter").value = cfg.drafter || "";
+  $("cfg-vision").value = cfg.vision === "on" ? "dynamic" : (cfg.vision || "off");
+  $("cfg-effort").value = cfg.reasoning_effort || "";
+  $("cfg-vram-res").value = cfg.vram_reserve_mib ?? 350;
+  $("cfg-ram-res").value = cfg.ram_reserve_mib ?? 2048;
+  $("cfg-ckpt").value = cfg.checkpoint_pool_mib ?? 256;
+  const hasProf = Boolean((cfg.expert_profile_save || "").trim());
+  $("cfg-prof-en").checked = hasProf;
+  $("cfg-prof-path").value = cfg.expert_profile_save || "models/qwen4-uncensored.prof";
+  $("cfg-prof-path").disabled = !hasProf;
+  $("cfg-gpu").value = String(cfg.gpu ?? "0");
+  $("cfg-host").value = cfg.host || "127.0.0.1";
+  $("cfg-port").value = cfg.port || 8081;
+  $("cfg-apikey").value = cfg.api_key || "";
+}
+
+function readConfigForm() {
+  return {
+    ...serveCfg,
+    model: $("cfg-model").value.trim(),
+    alias: $("cfg-alias").value.trim() || "qwen4-uncensored",
+    gpu: $("cfg-gpu").value.trim() || "0",
+    kv: $("cfg-kv").value,
+    kv_resident: $("cfg-kv-resident").value.trim() || "0",
+    max_context: Number($("cfg-ctx").value) || 65536,
+    max_running: Number($("cfg-max-running").value) || 1,
+    ple_io: $("cfg-ple-io").value,
+    vision: $("cfg-vision").value,
+    drafter: $("cfg-drafter").value,
+    reasoning_effort: $("cfg-effort").value,
+    vram_reserve_mib: Number($("cfg-vram-res").value) || 0,
+    ram_reserve_mib: Number($("cfg-ram-res").value) || 0,
+    checkpoint_pool_mib: Number($("cfg-ckpt").value) || 0,
+    expert_profile_save: $("cfg-prof-en").checked ? $("cfg-prof-path").value.trim() : "",
+    host: $("cfg-host").value.trim() || "127.0.0.1",
+    port: Number($("cfg-port").value) || 8081,
+    api_key: $("cfg-apikey").value.trim(),
+  };
+}
+
+function renderEngineStatus(st) {
+  engineStatus = st;
+  const badge = $("home-state-badge");
+  const launchBtn = $("btn-launch");
+  const running = st.state === "running";
+  const active = st.state === "running" || st.state === "starting";
+
+  badge.className = "badge";
+  if (st.state === "running") {
+    badge.classList.add("badge-running");
+    badge.textContent = "运行中";
+    launchBtn.textContent = "停止服务";
+    launchBtn.className = "btn btn-danger btn-lg";
+    launchBtn.disabled = false;
+  } else if (st.state === "starting") {
+    badge.classList.add("badge-starting");
+    badge.textContent = "加载模型中...";
+    launchBtn.textContent = "中止启动";
+    launchBtn.className = "btn btn-danger btn-lg";
+    launchBtn.disabled = false;
+  } else if (st.state === "stopping") {
+    badge.classList.add("badge-idle");
+    badge.textContent = "正在停止...";
+    launchBtn.disabled = true;
+  } else {
+    badge.classList.add("badge-idle");
+    badge.textContent = "已停止";
+    launchBtn.textContent = "启动服务";
+    launchBtn.className = "btn btn-primary btn-lg";
+    launchBtn.disabled = false;
+  }
+
+  $("btn-webui").disabled = !running;
+  $("btn-trim").disabled = !running;
+  $("btn-clear-cache").disabled = !running;
+  $("btn-con-webui").disabled = !running;
+  $("btn-con-stop").disabled = !active;
+
+  const h = String(Math.floor(st.uptime_secs / 3600)).padStart(2, "0");
+  const m = String(Math.floor((st.uptime_secs % 3600) / 60)).padStart(2, "0");
+  const s = String(st.uptime_secs % 60).padStart(2, "0");
+  const zh = { stopped: "已停止", starting: "加载模型中", running: "运行中", stopping: "停止中" }[st.state] || st.state;
+  $("console-status").textContent = `状态: ${zh}  |  PID: ${st.pid ?? "--"}  |  运行时长: ${h}:${m}:${s}`;
+  renderAgentHub();
+}
+
+function updateBranchBadge() {
+  const eff = resolveEffectiveBranch();
+  $("title-branch-tag").textContent = `${getBranchLabel(eff)} · Fluent`;
+  if ($("set-branch-detect") && lastHwSnap) {
+    const archZh = { blackwell: "Blackwell (RTX 50 系)", ada: "Ada Lovelace (RTX 40 系)", ampere: "Ampere (RTX 30 系)" }[lastHwSnap.gpu_arch] || "其他 / 通用";
+    $("set-branch-detect").textContent = `已识别架构: ${archZh}  →  推荐分支: ${getBranchLabel(eff)}`;
+  }
+}
+
+function renderHardware(snap) {
+  lastHwSnap = snap;
+  if (snap.vram_total_mib > 0) {
+    const used = (snap.vram_used_mib / 1024).toFixed(1);
+    const tot = (snap.vram_total_mib / 1024).toFixed(1);
+    const pct = Math.min(100, Math.round((snap.vram_used_mib * 100) / snap.vram_total_mib));
+    $("gpu-val").textContent = `${used} / ${tot} GiB`;
+    $("gpu-bar").style.width = `${pct}%`;
+    $("gpu-badge").textContent = `${snap.gpu_util}% · ${snap.gpu_temp}°C`;
+    $("gpu-sub").textContent = `${snap.gpu_name} (驱动 ${snap.driver_ver})`;
+  } else {
+    $("gpu-val").textContent = "--";
+    $("gpu-sub").textContent = snap.gpu_name;
+  }
+
+  $("ram-val").textContent = `${snap.ram_used_gb.toFixed(1)} / ${snap.ram_total_gb.toFixed(1)} GiB`;
+  $("ram-bar").style.width = `${Math.min(100, Math.round(snap.ram_percent))}%`;
+  $("ram-badge").textContent = `可用 ${snap.ram_free_gb.toFixed(1)} GiB`;
+  $("ram-sub").textContent = `内存占用率 ${snap.ram_percent.toFixed(0)}%`;
+
+  if (snap.disk_total_gb > 0) {
+    const pctD = Math.min(100, Math.round(((snap.disk_total_gb - snap.disk_free_gb) * 100) / snap.disk_total_gb));
+    $("disk-val").textContent = `剩余 ${snap.disk_free_gb.toFixed(1)} GiB`;
+    $("disk-bar").style.width = `${pctD}%`;
+    $("disk-badge").textContent = `${snap.disk_drive} 盘`;
+    $("disk-sub").textContent = `总容量 ${snap.disk_total_gb.toFixed(0)} GiB (建议 NVMe SSD)`;
+  }
+
+  const tierKey = `${snap.gpu_name}_${Math.round(snap.vram_total_mib / 1024)}_${Math.round(snap.ram_total_gb)}`;
+  if (tierKey !== lastPresetTierKey) {
+    lastPresetTierKey = tierKey;
+    renderHome();
+    renderModelsTable();
+    updateBranchBadge();
+  }
+
+  // Smart RAM warning: pre-launch check, or critical < 2.0 GiB while running
+  const warn = $("home-ram-warning");
+  const vramGiB = snap.vram_total_mib / 1024;
+  if (engineStatus.state === "running" && snap.ram_free_gb < 1.8) {
+    warn.textContent = `注意：当前系统剩余内存仅 ${snap.ram_free_gb.toFixed(1)} GiB，建议点击「实时日志 → 回收内存」或关闭部分后台程序以防卡顿。`;
+    warn.classList.remove("hidden");
+  } else if (
+    engineStatus.state === "stopped" &&
+    serveCfg &&
+    serveCfg.model.toLowerCase().includes("4.000bpw") &&
+    vramGiB < 20 &&
+    snap.ram_free_gb < 15.0
+  ) {
+    warn.textContent = `提示：当前可用内存为 ${snap.ram_free_gb.toFixed(1)} GiB，启动 4.000bpw 建议先空出 16 GiB+ 内存以避免专家溢出到 SSD 降速。`;
+    warn.classList.remove("hidden");
+  } else {
+    warn.classList.add("hidden");
+  }
+}
+
+function renderHealth(h) {
+  const pill = (label, ok) =>
+    `<span class="health-pill ${ok ? "health-ok" : "health-bad"}">${ok ? "✓" : "✗"} ${label}</span>`;
+  $("set-health-row").innerHTML =
+    pill("bin/basalt.exe", h.exe) +
+    pill("cublas64_13.dll", h.cublas) +
+    pill(".venv", h.venv) +
+    pill("serve/server.py", h.server_py) +
+    pill("basalt_config.json", h.config);
+}
+
+function populateSettings(s, sysProxy) {
+  $("set-basalt-dir").value = s.basalt_dir;
+  $("set-engine-branch").value = s.engine_branch || "auto";
+  $("set-theme").value = s.theme_mode;
+  $("set-mica").checked = Boolean(s.mica_enabled);
+  $("set-auto-open").checked = Boolean(s.auto_open_webui);
+  $("set-proxy-mode").value = s.proxy_mode;
+  $("set-custom-proxy").value = s.custom_proxy;
+  $("set-custom-proxy").disabled = s.proxy_mode !== "custom";
+  $("set-sys-proxy-hint").textContent = `当前 Windows 系统代理: ${sysProxy || "未启用"}`;
+  $("set-xet-conc").value = s.hf_xet_concurrency;
+  $("set-xet-cache").value = s.hf_xet_cache_gb;
+  $("agent-provider-id").value = s.provider_id || "custom";
+  $("agent-provider-name").value = s.provider_name || deriveProviderName(serveCfg?.model);
+  applyTheme(s.theme_mode, s.accent_color, s.mica_enabled);
+  updateBranchBadge();
+}
+
+async function applyPreset(preset) {
+  const matched = localModels.find((m) => m.filename.toLowerCase().includes(preset.matchToken.toLowerCase()));
+  serveCfg = { ...serveCfg, ...preset.overrides };
+  if (matched) serveCfg.model = matched.rel_path;
+  try {
+    await invoke("save_serve_config", { cfg: serveCfg });
+    populateConfigForm(serveCfg);
+    renderModelsTable();
+    renderHome();
+    renderAgentHub();
+    if (matched) {
+      showToast(`已应用预设: ${preset.title}`, `已切换至 ${matched.filename}`, "success");
+    } else {
+      showToast(`已应用参数: ${preset.title}`, `尚未检测到含 ${preset.matchToken} 的模型文件`, "warn", 4000);
+    }
+  } catch (e) {
+    showToast("应用预设失败", String(e), "error");
+  }
+}
+
+async function applyCustomPreset(cp) {
+  serveCfg = {
+    ...serveCfg,
+    model: cp.model || serveCfg.model,
+    kv: cp.kv,
+    kv_resident: cp.kv_resident,
+    max_context: cp.max_context,
+    max_running: cp.max_running,
+    ple_io: cp.ple_io,
+    vision: cp.vision,
+    drafter: cp.drafter,
+    reasoning_effort: cp.reasoning_effort,
+    vram_reserve_mib: cp.vram_reserve_mib,
+    ram_reserve_mib: cp.ram_reserve_mib,
+    checkpoint_pool_mib: cp.checkpoint_pool_mib,
+  };
+  try {
+    await invoke("save_serve_config", { cfg: serveCfg });
+    populateConfigForm(serveCfg);
+    renderModelsTable();
+    renderHome();
+    renderAgentHub();
+    showToast("已应用自定义预设", cp.title, "success");
+  } catch (e) {
+    showToast("应用失败", String(e), "error");
+  }
+}
+
+async function saveSettingsNow() {
+  appSettings = {
+    ...appSettings,
+    basalt_dir: $("set-basalt-dir").value.trim(),
+    engine_branch: $("set-engine-branch").value,
+    theme_mode: $("set-theme").value,
+    mica_enabled: $("set-mica").checked,
+    auto_open_webui: $("set-auto-open").checked,
+    proxy_mode: $("set-proxy-mode").value,
+    custom_proxy: $("set-custom-proxy").value.trim(),
+    hf_xet_concurrency: Number($("set-xet-conc").value) || 16,
+    hf_xet_cache_gb: Number($("set-xet-cache").value) || 18,
+    provider_id: $("agent-provider-id").value.trim() || "custom",
+    provider_name: $("agent-provider-name").value.trim(),
+  };
+  $("set-custom-proxy").disabled = appSettings.proxy_mode !== "custom";
+  applyTheme(appSettings.theme_mode, appSettings.accent_color, appSettings.mica_enabled);
+  updateBranchBadge();
+  try {
+    const health = await invoke("save_launcher_settings", { newSettings: appSettings });
+    renderHealth(health);
+  } catch (e) {
+    showToast("保存设置失败", String(e), "error");
+  }
+}
+
+async function bootstrap() {
+  const win = getCurrentWindow();
+  $("win-min").addEventListener("click", () => win.minimize());
+  $("win-max").addEventListener("click", () => win.toggleMaximize());
+  $("win-close").addEventListener("click", () => win.close());
+  $("nav-toggle-btn").addEventListener("click", () => $("sidebar").classList.toggle("collapsed"));
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => switchPage(btn.dataset.page));
+  });
+
+  // Home actions
+  $("btn-launch").addEventListener("click", async () => {
+    if (engineStatus.state === "running" || engineStatus.state === "starting") {
+      await invoke("stop_engine");
+      return;
+    }
+    try {
+      await invoke("start_engine", { cfg: serveCfg });
+      showToast("正在启动 Basalt", "模型加载中，可在「实时日志」查看进度", "info");
+    } catch (e) {
+      showToast("启动失败", String(e), "error", 4500);
+    }
+  });
+  $("btn-webui").addEventListener("click", () => invoke("open_external", { target: engineStatus.url }));
+  $("btn-con-webui").addEventListener("click", () => invoke("open_external", { target: engineStatus.url }));
+  $("btn-copy-api").addEventListener("click", () => {
+    const host = !serveCfg.host || serveCfg.host === "0.0.0.0" ? "127.0.0.1" : serveCfg.host;
+    copyText(`http://${host}:${serveCfg.port}/v1`, " API 地址");
+  });
+  $("btn-goto-config").addEventListener("click", () => switchPage("config"));
+  $("btn-goto-agent").addEventListener("click", () => switchPage("agent"));
+
+  // Custom preset modal
+  $("btn-save-preset-home").addEventListener("click", () => {
+    $("preset-modal-name").value = `${serveCfg.alias || "Basalt"} · ${Math.round(serveCfg.max_context / 1024)}K`;
+    $("preset-modal-desc").value = "";
+    $("preset-modal").classList.remove("hidden");
+  });
+  $("preset-modal-cancel").addEventListener("click", () => $("preset-modal").classList.add("hidden"));
+  $("preset-modal-ok").addEventListener("click", async () => {
+    const title = $("preset-modal-name").value.trim();
+    if (!title) return showToast("请输入预设名称", "名称不能为空", "warn");
+    const preset = {
+      id: `cp_${Date.now()}`,
+      title,
+      desc: $("preset-modal-desc").value.trim(),
+      model: serveCfg.model,
+      kv: serveCfg.kv,
+      kv_resident: serveCfg.kv_resident || "0",
+      max_context: Number(serveCfg.max_context),
+      max_running: Number(serveCfg.max_running),
+      ple_io: serveCfg.ple_io,
+      vision: serveCfg.vision,
+      drafter: serveCfg.drafter || "",
+      reasoning_effort: serveCfg.reasoning_effort || "",
+      vram_reserve_mib: Number(serveCfg.vram_reserve_mib),
+      ram_reserve_mib: Number(serveCfg.ram_reserve_mib),
+      checkpoint_pool_mib: Number(serveCfg.checkpoint_pool_mib),
+    };
+    appSettings.custom_presets = await invoke("save_custom_preset", { preset });
+    $("preset-modal").classList.add("hidden");
+    renderHome();
+    showToast("自定义预设已保存", title, "success");
+  });
+
+  // Agent Hub interactions
+  $("agent-provider-name").addEventListener("input", () => renderAgentHub());
+  $("agent-provider-name").addEventListener("change", saveSettingsNow);
+  $("agent-provider-id").addEventListener("input", () => renderAgentHub());
+  $("agent-provider-id").addEventListener("change", saveSettingsNow);
+
+  $("btn-copy-name").addEventListener("click", () => copyText($("agent-provider-name").value.trim(), "名称"));
+  $("btn-copy-full-model").addEventListener("click", () => {
+    const pid = $("agent-provider-id").value.trim() || "custom";
+    copyText(`${pid}/${serveCfg.alias}`, "完整模型名");
+  });
+  $("btn-copy-baseurl").addEventListener("click", () => copyText($("agent-base-url").value, " Base URL"));
+  $("btn-copy-snippet").addEventListener("click", () => copyText($("agent-snippet-box").textContent, "配置模板"));
+  $("btn-toggle-key").addEventListener("click", () => {
+    keyRevealed = !keyRevealed;
+    $("btn-toggle-key").textContent = keyRevealed ? "隐藏" : "显示";
+    renderAgentHub();
+  });
+  $("btn-copy-key").addEventListener("click", () => copyText((serveCfg.api_key || "").trim() || "sk-local", "密钥"));
+  $("btn-edit-key").addEventListener("click", () => {
+    switchPage("config");
+    setTimeout(() => $("cfg-apikey").focus(), 100);
+  });
+
+  $("pill-codex").addEventListener("click", () => {
+    activeSnippet = "codex";
+    document.querySelectorAll("#snippet-tabs .seg-tab").forEach((t) => t.classList.toggle("active", t.dataset.snip === "codex"));
+    renderAgentHub();
+    copyText(serveCfg.alias, " Codex 模型名");
+  });
+  $("pill-dsh").addEventListener("click", () => {
+    activeSnippet = "json";
+    document.querySelectorAll("#snippet-tabs .seg-tab").forEach((t) => t.classList.toggle("active", t.dataset.snip === "json"));
+    renderAgentHub();
+    copyText(serveCfg.alias, "模型名");
+  });
+  $("pill-claude").addEventListener("click", () => {
+    activeSnippet = "claude";
+    document.querySelectorAll("#snippet-tabs .seg-tab").forEach((t) => t.classList.toggle("active", t.dataset.snip === "claude"));
+    renderAgentHub();
+    copyText($("agent-snippet-box").textContent, " Claude Code 环境变量");
+  });
+
+  document.querySelectorAll("#protocol-tabs .seg-tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      activeProto = tab.dataset.proto;
+      document.querySelectorAll("#protocol-tabs .seg-tab").forEach((t) => t.classList.toggle("active", t === tab));
+      renderAgentHub();
+    });
+  });
+  document.querySelectorAll("#host-scope-tabs .seg-tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      activeHostScope = tab.dataset.scope;
+      document.querySelectorAll("#host-scope-tabs .seg-tab").forEach((t) => t.classList.toggle("active", t === tab));
+      renderAgentHub();
+    });
+  });
+  document.querySelectorAll("#snippet-tabs .seg-tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      activeSnippet = tab.dataset.snip;
+      document.querySelectorAll("#snippet-tabs .seg-tab").forEach((t) => t.classList.toggle("active", t === tab));
+      renderAgentHub();
+    });
+  });
+
+  $("btn-probe-proto").addEventListener("click", async () => {
+    $("btn-probe-proto").disabled = true;
+    $("btn-probe-proto").textContent = "检测中...";
+    try {
+      const res = await invoke("probe_agent_protocols", {
+        baseUrl: getAgentOrigin(),
+        apiKey: (serveCfg.api_key || "").trim(),
+        preferredModel: $("agent-test-model").value.trim() || serveCfg.alias || "",
+      });
+      $("probe-results-card").classList.remove("hidden");
+      const okCnt = res.checks.filter((c) => c.ok).length;
+      $("probe-summary").textContent = `通过 ${okCnt} / ${res.checks.length} 项  |  模型: ${res.models.join(", ") || "无"}`;
+      const grid = $("probe-grid");
+      grid.innerHTML = "";
+      for (const c of res.checks) {
+        const div = document.createElement("div");
+        div.className = `probe-item ${c.ok ? "ok" : "bad"}`;
+        div.innerHTML = `
+          <div class="probe-head"><span>${c.ok ? "✅" : "❌"} ${c.label}</span><span class="caption">${c.latency_ms} ms</span></div>
+          <div class="probe-ep">${c.endpoint}</div>
+          <div class="probe-detail"></div>
+        `;
+        div.querySelector(".probe-detail").textContent = c.detail;
+        grid.appendChild(div);
+      }
+      showToast("协议检测完成", `通过 ${okCnt} / ${res.checks.length} 项`, okCnt >= 3 ? "success" : "warn");
+    } catch (e) {
+      showToast("检测失败", String(e), "error");
+    } finally {
+      $("btn-probe-proto").disabled = false;
+      $("btn-probe-proto").textContent = "检测协议";
+    }
+  });
+
+  $("btn-test-model").addEventListener("click", async () => {
+    $("btn-test-model").disabled = true;
+    $("btn-test-model").textContent = "测速中...";
+    try {
+      const res = await invoke("test_agent_model", {
+        baseUrl: getAgentOrigin(),
+        apiKey: (serveCfg.api_key || "").trim(),
+        modelId: $("agent-test-model").value.trim() || serveCfg.alias || "",
+        prompt: "用一句话介绍你自己。",
+      });
+      $("model-test-card").classList.remove("hidden");
+      if (res.ok) {
+        $("test-metrics-lbl").textContent = `模型: ${res.model}  |  TTFT: ${res.ttft_ms} ms  |  总耗时: ${res.total_ms} ms  |  输出: ${res.completion_tokens} tok  |  速度: ${res.tok_per_sec} tok/s`;
+        $("test-reply-box").textContent = res.reply_preview || "（无文本输出）";
+        showToast("模型测速成功", `TTFT ${res.ttft_ms} ms · ${res.tok_per_sec} tok/s`, "success");
+      } else {
+        $("test-metrics-lbl").textContent = `模型: ${res.model}  |  失败`;
+        $("test-reply-box").textContent = res.error;
+        showToast("模型测试失败", res.error, "error");
+      }
+    } catch (e) {
+      showToast("测试失败", String(e), "error");
+    } finally {
+      $("btn-test-model").disabled = false;
+      $("btn-test-model").textContent = "检测模型 / 测速";
+    }
+  });
+
+  // Config actions
+  $("cfg-ctx-quick").addEventListener("change", (e) => {
+    if (e.target.value) {
+      $("cfg-ctx").value = e.target.value;
+      e.target.value = "";
+    }
+  });
+  $("cfg-prof-en").addEventListener("change", (e) => {
+    $("cfg-prof-path").disabled = !e.target.checked;
+  });
+  $("btn-refresh-models").addEventListener("click", async () => {
+    localModels = await invoke("refresh_models");
+    renderModelsTable();
+    renderHome();
+    showToast("模型列表已刷新", `检测到 ${localModels.length} 个 .basalt 模型`, "info", 1800);
+  });
+  $("btn-open-models-dir").addEventListener("click", async () => {
+    try { await invoke("open_models_folder"); } catch (e) { showToast("无法打开目录", String(e), "warn"); }
+  });
+  $("btn-export-cfg").addEventListener("click", async () => {
+    const dest = await dialog.save({
+      defaultPath: "basalt_config.json",
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    });
+    if (dest) {
+      await invoke("export_serve_config", { path: dest, cfg: readConfigForm() });
+      showToast("配置已导出", dest, "success");
+    }
+  });
+  $("btn-import-cfg").addEventListener("click", async () => {
+    const src = await dialog.open({
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    });
+    if (src) {
+      try {
+        serveCfg = await invoke("import_serve_config", { path: src });
+        populateConfigForm(serveCfg);
+        renderModelsTable();
+        renderHome();
+        renderAgentHub();
+        showToast("配置已导入", src, "success");
+      } catch (e) {
+        showToast("导入失败", String(e), "error");
+      }
+    }
+  });
+
+  async function doSaveCfg(restart) {
+    serveCfg = readConfigForm();
+    if (!serveCfg.model) {
+      showToast("配置无效", "请先选择一个 .basalt 模型", "error");
+      return;
+    }
+    try {
+      await invoke("save_serve_config", { cfg: serveCfg });
+      renderHome();
+      renderModelsTable();
+      renderAgentHub();
+      showToast("配置已保存", "已写入 basalt_config.json", "success", 2200);
+      if (restart) {
+        if (engineStatus.state === "running" || engineStatus.state === "starting") {
+          await invoke("stop_engine");
+          await new Promise((r) => setTimeout(r, 700));
+        }
+        await invoke("start_engine", { cfg: serveCfg });
+      }
+    } catch (e) {
+      showToast("操作失败", String(e), "error");
+    }
+  }
+  $("btn-save-cfg").addEventListener("click", () => doSaveCfg(false));
+  $("btn-save-restart").addEventListener("click", () => doSaveCfg(true));
+
+  // Console actions
+  $("btn-clear-cache").addEventListener("click", async () => {
+    try { showToast("KV 缓存已清空", await invoke("clear_engine_cache"), "success"); }
+    catch (e) { showToast("清空失败", String(e), "warn"); }
+  });
+  $("btn-trim").addEventListener("click", async () => {
+    try { showToast("内存回收完成", await invoke("trim_engine_memory"), "success"); }
+    catch (e) { showToast("回收失败", String(e), "warn"); }
+  });
+  $("btn-con-restart").addEventListener("click", () => doSaveCfg(true));
+  $("btn-con-stop").addEventListener("click", () => invoke("stop_engine"));
+  $("btn-copy-log").addEventListener("click", () => copyText($("console-output").textContent, "日志"));
+  $("btn-clear-log").addEventListener("click", () => {
+    logLines = [];
+    $("console-output").textContent = "";
+  });
+
+  // Download actions
+  $("dl-preset-repo").addEventListener("change", (e) => {
+    $("dl-repo-input").value = e.target.value;
+  });
+  $("btn-fetch-repo").addEventListener("click", async () => {
+    const repo = $("dl-repo-input").value.trim();
+    $("btn-fetch-repo").disabled = true;
+    $("dl-progress-bar").classList.remove("hidden");
+    $("dl-status-text").textContent = `正在查询 ${repo} ...`;
+    try {
+      const files = await invoke("list_hf_files", { repoId: repo });
+      const tbody = $("dl-table").querySelector("tbody");
+      tbody.innerHTML = "";
+      for (const f of files) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td><input type="checkbox" class="dl-chk" data-fn="${f.filename}" /></td>
+          <td>${f.filename}</td>
+          <td>${f.size_gib.toFixed(2)} GiB</td>
+          <td>${f.exists_local ? "✅ 已存在本地" : "未下载"}</td>
+        `;
+        tr.addEventListener("click", (ev) => {
+          if (ev.target.tagName !== "INPUT") {
+            const c = tr.querySelector("input");
+            c.checked = !c.checked;
+          }
+        });
+        tbody.appendChild(tr);
+      }
+      $("btn-start-dl").disabled = files.length === 0 || dlActive;
+      $("dl-status-text").textContent = `找到 ${files.length} 个 .basalt 模型文件（支持勾选多个并发拉取）`;
+    } catch (e) {
+      $("dl-status-text").textContent = String(e);
+      showToast("拉取列表失败", String(e), "error");
+    } finally {
+      $("btn-fetch-repo").disabled = false;
+      if (!dlActive) $("dl-progress-bar").classList.add("hidden");
+    }
+  });
+  $("btn-start-dl").addEventListener("click", async () => {
+    const chosen = Array.from(document.querySelectorAll(".dl-chk:checked")).map((c) => c.dataset.fn);
+    if (chosen.length === 0) return showToast("未选择文件", "请先勾选至少一个 .basalt 模型文件", "warn");
+    dlActive = true;
+    $("btn-start-dl").disabled = true;
+    $("btn-cancel-dl").disabled = false;
+    $("dl-progress-bar").classList.remove("hidden");
+    try {
+      await invoke("start_model_download", {
+        repoId: $("dl-repo-input").value.trim(),
+        filenames: chosen,
+      });
+    } catch (e) {
+      dlActive = false;
+      $("btn-start-dl").disabled = false;
+      $("btn-cancel-dl").disabled = true;
+      $("dl-progress-bar").classList.add("hidden");
+      showToast("启动下载失败", String(e), "error");
+    }
+  });
+  $("btn-cancel-dl").addEventListener("click", async () => {
+    $("btn-cancel-dl").disabled = true;
+    $("dl-status-text").textContent = "正在取消下载...";
+    await invoke("cancel_model_download");
+  });
+
+  // Settings actions
+  $("btn-browse-dir").addEventListener("click", async () => {
+    const picked = await dialog.open({ directory: true, defaultPath: $("set-basalt-dir").value });
+    if (picked) {
+      $("set-basalt-dir").value = picked;
+      await applyBasaltDir();
+    }
+  });
+  async function applyBasaltDir() {
+    await saveSettingsNow();
+    serveCfg = await invoke("load_serve_config");
+    localModels = await invoke("refresh_models");
+    populateConfigForm(serveCfg);
+    renderModelsTable();
+    renderHome();
+    renderAgentHub();
+    showToast("已更新引擎目录", appSettings.basalt_dir, "success");
+  }
+  $("btn-apply-dir").addEventListener("click", applyBasaltDir);
+  $("set-engine-branch").addEventListener("change", saveSettingsNow);
+  $("set-theme").addEventListener("change", saveSettingsNow);
+  $("set-mica").addEventListener("change", saveSettingsNow);
+  $("set-auto-open").addEventListener("change", saveSettingsNow);
+  $("set-proxy-mode").addEventListener("change", saveSettingsNow);
+  $("set-custom-proxy").addEventListener("change", saveSettingsNow);
+  $("set-xet-conc").addEventListener("change", saveSettingsNow);
+  $("set-xet-cache").addEventListener("change", saveSettingsNow);
+  document.querySelectorAll(".swatch").forEach((sw) => {
+    sw.addEventListener("click", () => {
+      appSettings.accent_color = sw.dataset.color;
+      saveSettingsNow();
+    });
+  });
+
+  $("btn-check-upd").addEventListener("click", async () => {
+    const branch = resolveEffectiveBranch();
+    $("btn-check-upd").disabled = true;
+    $("set-upd-text").textContent = `正在查询 ${getBranchLabel(branch)} 最新 Release...`;
+    try {
+      const rel = await invoke("check_update", { branch });
+      latestReleaseUrl = rel.html_url;
+      $("set-upd-text").textContent =
+        `[${rel.label} · ${rel.repo}] 最新版本：${rel.tag}（发布于 ${rel.published_at}）  |  Windows 包：${rel.win_asset_name || "见发布页"}`;
+      showToast("检查更新完成", `${rel.label} 最新版本: ${rel.tag}`, "info");
+    } catch (e) {
+      $("set-upd-text").textContent = String(e);
+      showToast("检查更新失败", String(e), "error");
+    } finally {
+      $("btn-check-upd").disabled = false;
+    }
+  });
+  $("btn-open-rel").addEventListener("click", () => invoke("open_external", { target: latestReleaseUrl }));
+
+  // Events
+  await listen("hw-snapshot", (e) => renderHardware(e.payload));
+  await listen("engine-status", (e) => {
+    const prev = engineStatus.state;
+    renderEngineStatus(e.payload);
+    if (prev !== "running" && e.payload.state === "running") {
+      showToast("Basalt 服务已就绪", `服务监听在 ${e.payload.url}`, "success", 3500);
+    }
+  });
+  await listen("engine-log", (e) => {
+    const line = String(e.payload);
+    const kw = $("log-filter").value.trim().toLowerCase();
+    if (kw && !line.toLowerCase().includes(kw)) return;
+    logLines.push(line);
+    if (logLines.length > 3000) logLines.shift();
+    const out = $("console-output");
+    out.textContent = logLines.join("\n");
+    if ($("log-autoscroll").checked) out.scrollTop = out.scrollHeight;
+  });
+  await listen("dl-log", (e) => {
+    const el = $("dl-log");
+    el.textContent += (el.textContent ? "\n" : "") + String(e.payload);
+    el.scrollTop = el.scrollHeight;
+  });
+  await listen("dl-progress", (e) => {
+    $("dl-status-text").textContent = e.payload.text;
+  });
+  await listen("dl-finished", async (e) => {
+    dlActive = false;
+    $("btn-start-dl").disabled = false;
+    $("btn-cancel-dl").disabled = true;
+    $("dl-progress-bar").classList.add("hidden");
+    $("dl-status-text").textContent = e.payload.message;
+    showToast(e.payload.ok ? "下载完成" : "下载结束", e.payload.message, e.payload.ok ? "success" : "warn", 4000);
+    if (e.payload.ok) {
+      localModels = await invoke("refresh_models");
+      renderModelsTable();
+      renderHome();
+    }
+  });
+
+  // Initial load
+  const bundle = await invoke("get_init_bundle");
+  appSettings = bundle.settings;
+  serveCfg = bundle.serve_cfg;
+  localModels = bundle.models;
+  branchesMeta = bundle.branches || [];
+  lanIp = bundle.lan_ip || "127.0.0.1";
+  populateSettings(appSettings, bundle.system_proxy);
+  renderHealth(bundle.health);
+  populateConfigForm(serveCfg);
+  renderModelsTable();
+  renderHome();
+  renderEngineStatus(bundle.engine_status);
+  renderAgentHub();
+}
+
+bootstrap().catch((err) => {
+  console.error(err);
+  showToast("初始化异常", String(err), "error", 6000);
+});

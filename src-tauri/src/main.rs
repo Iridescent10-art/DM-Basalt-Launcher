@@ -1,0 +1,362 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod agent_probe;
+mod config;
+mod downloader;
+mod engine;
+mod monitor;
+mod updater;
+
+use agent_probe::{probe_protocols, test_model_chat, ModelTestResult, ProtocolProbeResult};
+use config::{
+    check_basalt_environment, detect_lan_ipv4, detect_windows_proxy, scan_basalt_models,
+    BasaltServeConfig, CustomPreset, EnvHealth, LauncherSettings, ModelEntryInfo,
+};
+use downloader::{fetch_hf_repo_files, start_xet_download, DownloadManager, RemoteBasaltFile};
+use engine::{EngineManager, EngineStatusPayload};
+use monitor::collect_snapshot;
+use serde::Serialize;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tokio::sync::Mutex;
+use updater::{check_branch_update, list_branches, BranchMeta, ReleaseInfo};
+
+struct AppState {
+    settings: Arc<Mutex<LauncherSettings>>,
+    engine: EngineManager,
+    downloader: DownloadManager,
+}
+
+#[derive(Serialize)]
+struct InitBundle {
+    settings: LauncherSettings,
+    serve_cfg: BasaltServeConfig,
+    models: Vec<ModelEntryInfo>,
+    health: EnvHealth,
+    system_proxy: String,
+    lan_ip: String,
+    branches: Vec<BranchMeta>,
+    engine_status: EngineStatusPayload,
+}
+
+#[tauri::command]
+async fn get_init_bundle(state: State<'_, AppState>) -> Result<InitBundle, String> {
+    let settings = state.settings.lock().await.clone();
+    let serve_cfg = BasaltServeConfig::load_from_dir(&settings.basalt_dir);
+    let models = scan_basalt_models(&settings.basalt_dir);
+    let health = check_basalt_environment(&settings.basalt_dir);
+    let engine_status = state.engine.status().await;
+    Ok(InitBundle {
+        settings,
+        serve_cfg,
+        models,
+        health,
+        system_proxy: detect_windows_proxy(),
+        lan_ip: detect_lan_ipv4(),
+        branches: list_branches(),
+        engine_status,
+    })
+}
+
+#[tauri::command]
+async fn save_launcher_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    new_settings: LauncherSettings,
+) -> Result<EnvHealth, String> {
+    new_settings.save()?;
+    let mica = new_settings.mica_enabled;
+    let theme = new_settings.theme_mode.clone();
+    let health = check_basalt_environment(&new_settings.basalt_dir);
+    {
+        let mut g = state.settings.lock().await;
+        *g = new_settings;
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let dark_opt = match theme.as_str() {
+            "dark" => Some(true),
+            "light" => Some(false),
+            _ => None,
+        };
+        if mica {
+            let _ = window_vibrancy::apply_mica(&win, dark_opt);
+        } else {
+            let _ = window_vibrancy::clear_mica(&win);
+        }
+    }
+    Ok(health)
+}
+
+#[tauri::command]
+async fn save_custom_preset(
+    state: State<'_, AppState>,
+    preset: CustomPreset,
+) -> Result<Vec<CustomPreset>, String> {
+    let mut g = state.settings.lock().await;
+    if let Some(existing) = g.custom_presets.iter_mut().find(|p| p.id == preset.id) {
+        *existing = preset;
+    } else {
+        g.custom_presets.push(preset);
+    }
+    g.save()?;
+    Ok(g.custom_presets.clone())
+}
+
+#[tauri::command]
+async fn delete_custom_preset(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<CustomPreset>, String> {
+    let mut g = state.settings.lock().await;
+    g.custom_presets.retain(|p| p.id != id);
+    g.save()?;
+    Ok(g.custom_presets.clone())
+}
+
+#[tauri::command]
+async fn refresh_models(state: State<'_, AppState>) -> Result<Vec<ModelEntryInfo>, String> {
+    let dir = state.settings.lock().await.basalt_dir.clone();
+    Ok(scan_basalt_models(&dir))
+}
+
+#[tauri::command]
+async fn load_serve_config(state: State<'_, AppState>) -> Result<BasaltServeConfig, String> {
+    let dir = state.settings.lock().await.basalt_dir.clone();
+    Ok(BasaltServeConfig::load_from_dir(&dir))
+}
+
+#[tauri::command]
+async fn save_serve_config(
+    state: State<'_, AppState>,
+    cfg: BasaltServeConfig,
+) -> Result<String, String> {
+    let dir = state.settings.lock().await.basalt_dir.clone();
+    cfg.save_to_dir(&dir)
+}
+
+#[tauri::command]
+async fn export_serve_config(path: String, cfg: BasaltServeConfig) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(&cfg.to_basalt_json()).map_err(|e| e.to_string())?;
+    fs::write(&path, format!("{}\n", text)).map_err(|e| format!("导出配置失败: {}", e))
+}
+
+#[tauri::command]
+async fn import_serve_config(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<BasaltServeConfig, String> {
+    let text = fs::read_to_string(&path).map_err(|e| format!("读取配置失败: {}", e))?;
+    let val: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("JSON 格式无效: {}", e))?;
+    if !val.get("models").map(|v| v.is_array()).unwrap_or(false) {
+        return Err("不是有效的 basalt_config.json（缺少 models 数组）".to_string());
+    }
+    let dir = state.settings.lock().await.basalt_dir.clone();
+    let dest = Path::new(&dir).join("basalt_config.json");
+    fs::write(&dest, format!("{}\n", text)).map_err(|e| format!("写入配置失败: {}", e))?;
+    Ok(BasaltServeConfig::load_from_dir(&dir))
+}
+
+#[tauri::command]
+async fn start_engine(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    cfg: BasaltServeConfig,
+) -> Result<String, String> {
+    let settings = state.settings.lock().await.clone();
+    cfg.save_to_dir(&settings.basalt_dir)?;
+    let model_path = Path::new(&settings.basalt_dir).join(&cfg.model);
+    if !model_path.is_file() {
+        return Err(format!("模型文件不存在: {}", model_path.display()));
+    }
+    state
+        .engine
+        .start(
+            app,
+            settings.basalt_dir,
+            cfg.host,
+            cfg.port,
+            settings.auto_open_webui,
+        )
+        .await
+}
+
+#[tauri::command]
+async fn stop_engine(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.engine.stop(&app).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn trim_engine_memory(state: State<'_, AppState>) -> Result<String, String> {
+    state.engine.trim_memory().await
+}
+
+#[tauri::command]
+async fn clear_engine_cache(state: State<'_, AppState>) -> Result<String, String> {
+    state.engine.clear_kv_cache().await
+}
+
+#[tauri::command]
+async fn probe_agent_protocols(
+    base_url: String,
+    api_key: String,
+    preferred_model: String,
+) -> Result<ProtocolProbeResult, String> {
+    probe_protocols(base_url, api_key, preferred_model).await
+}
+
+#[tauri::command]
+async fn test_agent_model(
+    base_url: String,
+    api_key: String,
+    model_id: String,
+    prompt: String,
+) -> Result<ModelTestResult, String> {
+    Ok(test_model_chat(base_url, api_key, model_id, prompt).await)
+}
+
+#[tauri::command]
+async fn open_external(target: String) -> Result<(), String> {
+    open::that(&target).map_err(|e| format!("无法打开 {}: {}", target, e))
+}
+
+#[tauri::command]
+async fn open_models_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.settings.lock().await.basalt_dir.clone();
+    let p = Path::new(&dir).join("models");
+    if !p.is_dir() {
+        return Err(format!("目录不存在: {}", p.display()));
+    }
+    open::that(&p).map_err(|e| format!("打开目录失败: {}", e))
+}
+
+#[tauri::command]
+async fn list_hf_files(
+    state: State<'_, AppState>,
+    repo_id: String,
+) -> Result<Vec<RemoteBasaltFile>, String> {
+    let settings = state.settings.lock().await.clone();
+    let proxy = settings.effective_proxy();
+    fetch_hf_repo_files(repo_id, settings.basalt_dir, proxy).await
+}
+
+#[tauri::command]
+async fn start_model_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    repo_id: String,
+    filenames: Vec<String>,
+) -> Result<(), String> {
+    let settings = state.settings.lock().await.clone();
+    start_xet_download(
+        app,
+        state.downloader.clone(),
+        repo_id,
+        filenames,
+        settings.basalt_dir.clone(),
+        settings.effective_proxy(),
+        settings.hf_xet_concurrency,
+        settings.hf_xet_cache_gb,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn cancel_model_download(state: State<'_, AppState>) -> Result<(), String> {
+    state.downloader.cancel().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_update(
+    state: State<'_, AppState>,
+    branch: String,
+) -> Result<ReleaseInfo, String> {
+    let proxy = state.settings.lock().await.effective_proxy();
+    check_branch_update(branch, proxy).await
+}
+
+fn main() {
+    let settings = Arc::new(Mutex::new(LauncherSettings::load()));
+    let engine = EngineManager::new();
+    let downloader = DownloadManager::new();
+
+    let state = AppState {
+        settings: settings.clone(),
+        engine: engine.clone(),
+        downloader: downloader.clone(),
+    };
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(state)
+        .setup(move |app| {
+            if let Some(win) = app.get_webview_window("main") {
+                let s = settings.blocking_lock().clone();
+                if s.mica_enabled {
+                    let dark_opt = match s.theme_mode.as_str() {
+                        "dark" => Some(true),
+                        "light" => Some(false),
+                        _ => None,
+                    };
+                    let _ = window_vibrancy::apply_mica(&win, dark_opt);
+                }
+
+                let eng_close = engine.clone();
+                let dl_close = downloader.clone();
+                win.on_window_event(move |event| {
+                    if let WindowEvent::Destroyed = event {
+                        eng_close.stop_blocking();
+                        dl_close.cancel_blocking();
+                    }
+                });
+            }
+
+            // Background hardware monitor loop
+            let app_handle = app.handle().clone();
+            let settings_mon = settings.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let watch_dir = settings_mon.lock().await.basalt_dir.clone();
+                    let snap = tokio::task::spawn_blocking(move || collect_snapshot(&watch_dir))
+                        .await
+                        .ok();
+                    if let Some(s) = snap {
+                        let _ = app_handle.emit("hw-snapshot", s);
+                    }
+                    tokio::time::sleep(Duration::from_millis(1800)).await;
+                }
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_init_bundle,
+            save_launcher_settings,
+            save_custom_preset,
+            delete_custom_preset,
+            refresh_models,
+            load_serve_config,
+            save_serve_config,
+            export_serve_config,
+            import_serve_config,
+            start_engine,
+            stop_engine,
+            trim_engine_memory,
+            clear_engine_cache,
+            probe_agent_protocols,
+            test_agent_model,
+            open_external,
+            open_models_folder,
+            list_hf_files,
+            start_model_download,
+            cancel_model_download,
+            check_update,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Basalt Launcher");
+}

@@ -1,0 +1,20 @@
+# Rust 构建产物
+src-tauri/target/
+
+# Tauri 自动生成
+src-tauri/gen/
+
+# 发布打包输出
+dist/
+
+# 根目录编译出的可执行文件
+Basalt-Ada-Launcher.exe
+
+# 本地运行时配置（含机器路径，不入库）
+launcher_settings.json
+
+# 通用
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
