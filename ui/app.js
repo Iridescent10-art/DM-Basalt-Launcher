@@ -15,6 +15,8 @@ let engineStatus = { state: "stopped", pid: null, url: "http://127.0.0.1:8081", 
 let latestReleaseUrl = "https://github.com/jesdga95/basalt/releases";
 let dlActive = false;
 let logLines = [];
+let engineBases = [];
+let uninstallArmed = null; // 卸载二次确认：已点过一次的底座路径
 
 // Agent Hub state
 let activeProto = "openai"; // openai | responses | anthropic
@@ -93,6 +95,94 @@ function resolveEffectiveBranch() {
 function getBranchLabel(branchId) {
   const found = branchesMeta.find((b) => b.id === branchId);
   return found ? found.label : { official: "官方 Basalt", ada: "Basalt-Ada", ampere: "Basalt-Ampere" }[branchId] || "Basalt";
+}
+
+async function refreshAfterDeploy() {
+  const bundle = await invoke("get_init_bundle");
+  appSettings = bundle.settings;
+  serveCfg = bundle.serve_cfg;
+  localModels = bundle.models;
+  populateSettings(appSettings, bundle.system_proxy);
+  renderHealth(bundle.health);
+  populateConfigForm(serveCfg);
+  renderModelsTable();
+  renderHome();
+  renderEngineStatus(bundle.engine_status);
+  renderAgentHub();
+  await scanEngineBases();
+}
+
+// ===== 已安装底座扫描 / 卸载 =====
+function fmtBaseSize(mib) {
+  return mib >= 1024 ? `${(mib / 1024).toFixed(2)} GiB` : `${Math.round(mib)} MiB`;
+}
+
+function renderBasesTable() {
+  const tbody = document.querySelector("#bases-table tbody");
+  if (!tbody) return;
+  tbody.innerHTML = "";
+  const empty = $("base-scan-empty");
+  if (!engineBases.length) {
+    empty.textContent = "未扫描到已安装的底座。";
+    return;
+  }
+  empty.textContent = engineBases.some((b) => b.shared_data)
+    ? "共有 " + engineBases.length + " 个底座；带「保留数据」标记的底座被当前底座引用（models/.venv junction），卸载只删除引擎文件、保留模型与虚拟环境。"
+    : "共有 " + engineBases.length + " 个底座；卸载会删除整个底座目录（当前使用中的底座不能卸载）。";
+  for (const b of engineBases) {
+    const tr = document.createElement("tr");
+    const status = b.is_current
+      ? '<span class="fit-pill">当前使用中</span>'
+      : b.shared_data
+        ? '<span class="fit-pill">可选 · 保留数据卸载</span>'
+        : '<span class="fit-pill">可选</span>';
+    const armed = uninstallArmed === b.path;
+    const action = b.is_current
+      ? '<button class="btn btn-secondary btn-sm" disabled>卸载</button>'
+      : `<button class="btn ${armed ? "btn-primary" : "btn-secondary"} btn-sm btn-uninstall-base" data-path="${b.path.replace(/"/g, "&quot;")}">${armed ? "再次点击确认" : b.shared_data ? "卸载(保留数据)" : "卸载"}</button>`;
+    tr.innerHTML = `
+      <td>${b.version}</td>
+      <td>${b.branch}</td>
+      <td class="mono-text" title="${b.path.replace(/"/g, "&quot;")}">${b.path}</td>
+      <td>${fmtBaseSize(b.size_mib)}</td>
+      <td>${status}</td>
+      <td>${action}</td>
+    `;
+    tbody.appendChild(tr);
+  }
+  tbody.querySelectorAll(".btn-uninstall-base").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const path = btn.dataset.path;
+      if (uninstallArmed !== path) {
+        uninstallArmed = path;
+        renderBasesTable();
+        return;
+      }
+      uninstallArmed = null;
+      btn.disabled = true;
+      $("base-scan-hint").textContent = "正在卸载...";
+      try {
+        const msg = await invoke("uninstall_engine_base", { path });
+        showToast("卸载完成", msg, "success", 5000);
+      } catch (e) {
+        showToast("卸载失败", String(e), "error", 5000);
+      }
+      await scanEngineBases();
+    });
+  });
+}
+
+async function scanEngineBases() {
+  try {
+    engineBases = await invoke("scan_engine_bases");
+    uninstallArmed = null;
+    const t = new Date().toLocaleTimeString();
+    $("base-scan-hint").textContent = `上次扫描 ${t} · 共 ${engineBases.length} 个底座`;
+    renderBasesTable();
+  } catch (e) {
+    $("base-scan-hint").textContent = "扫描失败";
+    showToast("扫描底座失败", String(e), "error", 4000);
+  }
 }
 
 function getSmartPresets(vramGiB, ramGiB) {
@@ -643,6 +733,8 @@ function renderHealth(h) {
 
 function populateSettings(s, sysProxy) {
   $("set-basalt-dir").value = s.basalt_dir;
+  $("base-deploy-dir").value = s.deploy_root || "";
+  $("dl-models-dir").value = s.models_dir || "";
   $("set-engine-branch").value = s.engine_branch || "auto";
   $("set-theme").value = s.theme_mode;
   $("set-mica").checked = Boolean(s.mica_enabled);
@@ -1198,6 +1290,89 @@ async function bootstrap() {
     }
   });
 
+  // ===== 一键部署底座 (引擎运行时) =====
+  $("btn-deploy-base").addEventListener("click", async () => {
+    let branch = $("base-branch").value;
+    if (branch === "auto") {
+      const arch = lastHwSnap?.gpu_arch || "other";
+      branch = arch === "blackwell" ? "official" : arch === "ampere" ? "ampere" : "ada";
+    }
+    const customRoot = $("base-deploy-dir").value.trim();
+    $("btn-deploy-base").disabled = true;
+    $("btn-cancel-base").disabled = false;
+    $("base-progress-bar").classList.remove("hidden");
+    $("base-log").textContent = "";
+    $("base-status-text").textContent = `正在部署 ${getBranchLabel(branch)} 底座...`;
+    try {
+      const rep = await invoke("deploy_base", { branch, customRoot });
+      $("base-status-text").textContent = rep.message;
+      showToast("底座部署完成", rep.message, "success", 5000);
+      await refreshAfterDeploy();
+    } catch (e) {
+      const msg = String(e);
+      $("base-status-text").textContent = msg;
+      showToast("底座部署失败", msg, "error", 6000);
+    } finally {
+      $("btn-deploy-base").disabled = false;
+      $("btn-cancel-base").disabled = true;
+      $("base-progress-bar").classList.add("hidden");
+    }
+  });
+  $("btn-cancel-base").addEventListener("click", () => {
+    $("base-status-text").textContent = "正在取消部署...";
+    invoke("cancel_base_deploy");
+  });
+  listen("base-log", (e) => {
+    const el = $("base-log");
+    el.textContent += (el.textContent ? "\n" : "") + String(e.payload);
+    el.scrollTop = el.scrollHeight;
+  });
+  listen("base-progress", (e) => {
+    $("base-status-text").textContent = e.payload.text;
+  });
+  $("btn-scan-bases").addEventListener("click", scanEngineBases);
+
+  // ===== 自定义路径：底座部署根目录 / 模型保存目录 =====
+  async function persistPaths(patch) {
+    appSettings = { ...appSettings, ...patch };
+    try {
+      await invoke("save_launcher_settings", { newSettings: appSettings });
+    } catch (e) {
+      showToast("保存路径失败", String(e), "error");
+    }
+  }
+  $("btn-browse-deploy-dir").addEventListener("click", async () => {
+    const picked = await dialog.open({ directory: true, defaultPath: $("base-deploy-dir").value || appSettings.basalt_dir || "" });
+    if (!picked) return;
+    $("base-deploy-dir").value = picked;
+    await persistPaths({ deploy_root: picked });
+    showToast("已更新部署根目录", picked, "success", 2500);
+  });
+  $("base-deploy-dir").addEventListener("change", async () => {
+    await persistPaths({ deploy_root: $("base-deploy-dir").value.trim() });
+  });
+  async function applyModelsDir() {
+    const v = $("dl-models-dir").value.trim();
+    await persistPaths({ models_dir: v });
+    try {
+      localModels = await invoke("refresh_models");
+      renderModelsTable();
+      $("dl-status-text").textContent = v
+        ? `模型保存目录: ${v}（下载将保存到此目录，模型列表已合并显示）`
+        : `模型保存目录: ${appSettings.basalt_dir}\\models（默认）`;
+      showToast("已更新模型保存目录", v || "恢复默认 models/ 目录", "success", 2500);
+    } catch (e) {
+      showToast("刷新模型列表失败", String(e), "error");
+    }
+  }
+  $("btn-browse-models-dir").addEventListener("click", async () => {
+    const picked = await dialog.open({ directory: true, defaultPath: $("dl-models-dir").value || appSettings.basalt_dir || "" });
+    if (!picked) return;
+    $("dl-models-dir").value = picked;
+    await applyModelsDir();
+  });
+  $("dl-models-dir").addEventListener("change", applyModelsDir);
+
   // Initial load
   const bundle = await invoke("get_init_bundle");
   appSettings = bundle.settings;
@@ -1206,12 +1381,14 @@ async function bootstrap() {
   branchesMeta = bundle.branches || [];
   lanIp = bundle.lan_ip || "127.0.0.1";
   populateSettings(appSettings, bundle.system_proxy);
+  $("base-branch").value = appSettings.engine_branch || "auto";
   renderHealth(bundle.health);
   populateConfigForm(serveCfg);
   renderModelsTable();
   renderHome();
   renderEngineStatus(bundle.engine_status);
   renderAgentHub();
+  await scanEngineBases();
 }
 
 bootstrap().catch((err) => {

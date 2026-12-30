@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -31,13 +32,19 @@ pub struct DownloadProgressPayload {
 #[derive(Clone)]
 pub struct DownloadManager {
     pub active_pid: Arc<Mutex<Option<u32>>>,
+    pub deploy_token: Arc<AtomicBool>,
 }
 
 impl DownloadManager {
     pub fn new() -> Self {
         Self {
             active_pid: Arc::new(Mutex::new(None)),
+            deploy_token: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn set_deploy_cancel(&self, v: bool) {
+        self.deploy_token.store(v, Ordering::Relaxed);
     }
 
     pub async fn cancel(&self) {
@@ -64,7 +71,7 @@ impl DownloadManager {
 
 pub async fn fetch_hf_repo_files(
     repo_id: String,
-    basalt_dir: String,
+    models_dir: String,
     proxy: String,
 ) -> Result<Vec<RemoteBasaltFile>, String> {
     let repo = repo_id.trim();
@@ -93,7 +100,7 @@ pub async fn fetch_hf_repo_files(
         .await
         .map_err(|e| format!("解析文件列表失败: {}", e))?;
 
-    let models_dir = Path::new(&basalt_dir).join("models");
+    let models_dir = Path::new(&models_dir);
     let mut out = Vec::new();
     for item in items {
         let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -158,7 +165,7 @@ pub async fn start_xet_download(
     mgr: DownloadManager,
     repo_id: String,
     filenames: Vec<String>,
-    basalt_dir: String,
+    models_dir: String,
     proxy: String,
     concurrency: u32,
     cache_gb: u32,
@@ -173,7 +180,7 @@ pub async fn start_xet_download(
         }
     }
 
-    let models_dir = Path::new(&basalt_dir).join("models");
+    let models_dir = PathBuf::from(&models_dir);
     let _ = fs::create_dir_all(&models_dir);
 
     let mut args = vec![

@@ -199,6 +199,8 @@ impl Default for CustomPreset {
 #[serde(default)]
 pub struct LauncherSettings {
     pub basalt_dir: String,
+    pub deploy_root: String,   // 自定义底座部署根目录（空 = 自动：当前底座同级 basalt-engines/）
+    pub models_dir: String,    // 自定义模型目录（空 = 当前底座 models/）
     pub engine_branch: String, // auto | official | ada | ampere
     pub theme_mode: String,    // auto | light | dark
     pub accent_color: String,
@@ -218,6 +220,8 @@ impl Default for LauncherSettings {
     fn default() -> Self {
         Self {
             basalt_dir: auto_detect_basalt_dir(),
+            deploy_root: String::new(),
+            models_dir: String::new(),
             engine_branch: "auto".to_string(),
             theme_mode: "dark".to_string(),
             accent_color: "#0078D4".to_string(),
@@ -298,9 +302,25 @@ fn parse_bpw_tag(filename: &str) -> String {
     "未知精度".to_string()
 }
 
-pub fn scan_basalt_models(basalt_dir: &str) -> Vec<ModelEntryInfo> {
-    let models_dir = Path::new(basalt_dir).join("models");
-    let Ok(entries) = fs::read_dir(&models_dir) else {
+/// 实际使用的模型目录：自定义目录（非空）优先，否则为当前底座的 models/。
+pub fn effective_models_dir(basalt_dir: &str, custom: &str) -> PathBuf {
+    let c = custom.trim();
+    if c.is_empty() {
+        Path::new(basalt_dir).join("models")
+    } else {
+        PathBuf::from(c)
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+fn scan_models_dir(models_dir: &Path, absolute_rel: bool) -> Vec<ModelEntryInfo> {
+    let Ok(entries) = fs::read_dir(models_dir) else {
         return Vec::new();
     };
 
@@ -355,7 +375,11 @@ pub fn scan_basalt_models(basalt_dir: &str) -> Vec<ModelEntryInfo> {
                 });
             ModelEntryInfo {
                 bpw_tag: parse_bpw_tag(&filename),
-                rel_path: format!("models/{}", filename),
+                rel_path: if absolute_rel {
+                    p.to_string_lossy().to_string()
+                } else {
+                    format!("models/{}", filename)
+                },
                 full_path: p.to_string_lossy().to_string(),
                 filename,
                 size_gib,
@@ -363,6 +387,28 @@ pub fn scan_basalt_models(basalt_dir: &str) -> Vec<ModelEntryInfo> {
             }
         })
         .collect()
+}
+
+/// 扫描模型：底座 models/ 中的模型使用相对路径（models/xxx.basalt），
+/// 自定义模型目录中的模型使用绝对路径（引擎配置加载支持绝对路径）。
+/// 若配置了自定义模型目录，则两处都列出（按文件名去重，底座目录优先）。
+pub fn scan_basalt_models(basalt_dir: &str, custom_models_dir: &str) -> Vec<ModelEntryInfo> {
+    let default_dir = Path::new(basalt_dir).join("models");
+    let mut out = scan_models_dir(&default_dir, false);
+    let c = custom_models_dir.trim();
+    if !c.is_empty() {
+        let custom = PathBuf::from(c);
+        if !same_path(&custom, &default_dir) {
+            let seen: std::collections::HashSet<String> =
+                out.iter().map(|m| m.filename.to_lowercase()).collect();
+            for m in scan_models_dir(&custom, true) {
+                if !seen.contains(&m.filename.to_lowercase()) {
+                    out.push(m);
+                }
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -429,11 +475,11 @@ fn val_to_str(v: &Value) -> String {
 }
 
 impl BasaltServeConfig {
-    pub fn load_from_dir(basalt_dir: &str) -> Self {
+    pub fn load_from_dir(basalt_dir: &str, custom_models_dir: &str) -> Self {
         let cfg_path = Path::new(basalt_dir).join("basalt_config.json");
         let mut cfg = Self::default();
         let Ok(text) = fs::read_to_string(&cfg_path) else {
-            let models = scan_basalt_models(basalt_dir);
+            let models = scan_basalt_models(basalt_dir, custom_models_dir);
             if let Some(first) = models.first() {
                 cfg.model = first.rel_path.clone();
             }

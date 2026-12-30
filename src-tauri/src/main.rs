@@ -2,6 +2,7 @@
 
 mod agent_probe;
 mod config;
+mod deployer;
 mod downloader;
 mod engine;
 mod monitor;
@@ -9,9 +10,11 @@ mod updater;
 
 use agent_probe::{probe_protocols, test_model_chat, ModelTestResult, ProtocolProbeResult};
 use config::{
-    check_basalt_environment, detect_lan_ipv4, detect_windows_proxy, scan_basalt_models,
-    BasaltServeConfig, CustomPreset, EnvHealth, LauncherSettings, ModelEntryInfo,
+    check_basalt_environment, detect_lan_ipv4, detect_windows_proxy, effective_models_dir,
+    scan_basalt_models, BasaltServeConfig, CustomPreset, EnvHealth, LauncherSettings,
+    ModelEntryInfo,
 };
+use deployer::{deploy_base as run_deploy_base, DeployReport};
 use downloader::{fetch_hf_repo_files, start_xet_download, DownloadManager, RemoteBasaltFile};
 use engine::{EngineManager, EngineStatusPayload};
 use monitor::collect_snapshot;
@@ -45,8 +48,8 @@ struct InitBundle {
 #[tauri::command]
 async fn get_init_bundle(state: State<'_, AppState>) -> Result<InitBundle, String> {
     let settings = state.settings.lock().await.clone();
-    let serve_cfg = BasaltServeConfig::load_from_dir(&settings.basalt_dir);
-    let models = scan_basalt_models(&settings.basalt_dir);
+    let serve_cfg = BasaltServeConfig::load_from_dir(&settings.basalt_dir, &settings.models_dir);
+    let models = scan_basalt_models(&settings.basalt_dir, &settings.models_dir);
     let health = check_basalt_environment(&settings.basalt_dir);
     state.engine.adopt_existing(serve_cfg.port).await;
     let engine_status = state.engine.status().await;
@@ -119,14 +122,20 @@ async fn delete_custom_preset(
 
 #[tauri::command]
 async fn refresh_models(state: State<'_, AppState>) -> Result<Vec<ModelEntryInfo>, String> {
-    let dir = state.settings.lock().await.basalt_dir.clone();
-    Ok(scan_basalt_models(&dir))
+    let (dir, mdir) = {
+        let g = state.settings.lock().await;
+        (g.basalt_dir.clone(), g.models_dir.clone())
+    };
+    Ok(scan_basalt_models(&dir, &mdir))
 }
 
 #[tauri::command]
 async fn load_serve_config(state: State<'_, AppState>) -> Result<BasaltServeConfig, String> {
-    let dir = state.settings.lock().await.basalt_dir.clone();
-    Ok(BasaltServeConfig::load_from_dir(&dir))
+    let (dir, mdir) = {
+        let g = state.settings.lock().await;
+        (g.basalt_dir.clone(), g.models_dir.clone())
+    };
+    Ok(BasaltServeConfig::load_from_dir(&dir, &mdir))
 }
 
 #[tauri::command]
@@ -155,10 +164,13 @@ async fn import_serve_config(
     if !val.get("models").map(|v| v.is_array()).unwrap_or(false) {
         return Err("不是有效的 basalt_config.json（缺少 models 数组）".to_string());
     }
-    let dir = state.settings.lock().await.basalt_dir.clone();
+    let (dir, mdir) = {
+        let g = state.settings.lock().await;
+        (g.basalt_dir.clone(), g.models_dir.clone())
+    };
     let dest = Path::new(&dir).join("basalt_config.json");
     fs::write(&dest, format!("{}\n", text)).map_err(|e| format!("写入配置失败: {}", e))?;
-    Ok(BasaltServeConfig::load_from_dir(&dir))
+    Ok(BasaltServeConfig::load_from_dir(&dir, &mdir))
 }
 
 #[tauri::command]
@@ -227,8 +239,11 @@ async fn open_external(target: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn open_models_folder(state: State<'_, AppState>) -> Result<(), String> {
-    let dir = state.settings.lock().await.basalt_dir.clone();
-    let p = Path::new(&dir).join("models");
+    let (dir, mdir) = {
+        let g = state.settings.lock().await;
+        (g.basalt_dir.clone(), g.models_dir.clone())
+    };
+    let p = effective_models_dir(&dir, &mdir);
     if !p.is_dir() {
         return Err(format!("目录不存在: {}", p.display()));
     }
@@ -242,7 +257,8 @@ async fn list_hf_files(
 ) -> Result<Vec<RemoteBasaltFile>, String> {
     let settings = state.settings.lock().await.clone();
     let proxy = settings.effective_proxy();
-    fetch_hf_repo_files(repo_id, settings.basalt_dir, proxy).await
+    let mdir = effective_models_dir(&settings.basalt_dir, &settings.models_dir);
+    fetch_hf_repo_files(repo_id, mdir.to_string_lossy().to_string(), proxy).await
 }
 
 #[tauri::command]
@@ -253,12 +269,13 @@ async fn start_model_download(
     filenames: Vec<String>,
 ) -> Result<(), String> {
     let settings = state.settings.lock().await.clone();
+    let mdir = effective_models_dir(&settings.basalt_dir, &settings.models_dir);
     start_xet_download(
         app,
         state.downloader.clone(),
         repo_id,
         filenames,
-        settings.basalt_dir.clone(),
+        mdir.to_string_lossy().to_string(),
         settings.effective_proxy(),
         settings.hf_xet_concurrency,
         settings.hf_xet_cache_gb,
@@ -279,6 +296,74 @@ async fn check_update(
 ) -> Result<ReleaseInfo, String> {
     let proxy = state.settings.lock().await.effective_proxy();
     check_branch_update(branch, proxy).await
+}
+
+#[tauri::command]
+async fn deploy_base(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    branch: String,
+    custom_root: String,
+) -> Result<DeployReport, String> {
+    let root_arg = custom_root.trim().to_string();
+    let (proxy, current) = {
+        let mut g = state.settings.lock().await;
+        let proxy = g.effective_proxy();
+        let current = g.basalt_dir.clone();
+        g.deploy_root = root_arg.clone();
+        let _ = g.save();
+        (proxy, current)
+    };
+    let report = run_deploy_base(
+        app.clone(),
+        state.downloader.clone(),
+        state.engine.clone(),
+        current,
+        branch,
+        proxy,
+        root_arg,
+    )
+    .await
+    .map_err(|e| {
+        if e == deployer::CANCELLED {
+            "部署已取消（已清理未完成的下载）".to_string()
+        } else {
+            e
+        }
+    })?;
+    {
+        let mut g = state.settings.lock().await;
+        g.basalt_dir = report.basalt_dir.clone();
+        g.save()?;
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+fn cancel_base_deploy(state: State<'_, AppState>) -> Result<(), String> {
+    state.downloader.set_deploy_cancel(true);
+    Ok(())
+}
+
+#[tauri::command]
+async fn scan_engine_bases(
+    state: State<'_, AppState>,
+) -> Result<Vec<deployer::EngineBaseInfo>, String> {
+    let (current, root) = {
+        let g = state.settings.lock().await;
+        (g.basalt_dir.clone(), g.deploy_root.clone())
+    };
+    tauri::async_runtime::spawn_blocking(move || deployer::scan_engine_bases(&current, &root))
+        .await
+        .map_err(|e| format!("扫描底座失败: {}", e))
+}
+
+#[tauri::command]
+async fn uninstall_engine_base(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    let current = state.settings.lock().await.basalt_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || deployer::uninstall_engine_base(&current, &path))
+        .await
+        .map_err(|e| format!("卸载底座失败: {}", e))?
 }
 
 #[tauri::command]
@@ -405,6 +490,10 @@ fn main() {
             start_model_download,
             cancel_model_download,
             check_update,
+            deploy_base,
+            cancel_base_deploy,
+            scan_engine_bases,
+            uninstall_engine_base,
             exit_app,
             set_close_action,
         ])

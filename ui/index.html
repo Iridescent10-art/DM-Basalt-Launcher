@@ -494,7 +494,63 @@
             </div>
           </div>
 
+          <div class="card header-card">
+            <div class="card-header-row">
+              <div class="card-header">一键部署底座 (Basalt 引擎运行时)</div>
+              <div class="row-actions">
+                <select id="base-branch" class="select select-mid" style="width:240px">
+                  <option value="auto">自动匹配当前显卡架构</option>
+                  <option value="official">官方 Basalt (jesdga95 · RTX 50 系)</option>
+                  <option value="ada">Basalt-Ada (KurrynDev13 · RTX 40 系)</option>
+                  <option value="ampere">Basalt-Ampere (dunkman · RTX 30 系)</option>
+                </select>
+                <button id="btn-deploy-base" class="btn btn-primary btn-sm">一键部署底座</button>
+                <button id="btn-cancel-base" class="btn btn-secondary btn-sm" disabled>取消</button>
+              </div>
+            </div>
+            <div class="caption">拉取所选分支最新 GitHub Release 的 Windows x64 包 → 流式下载 → 解压到部署根目录（默认 basalt-engines/）→ 自动用 junction 挂载现有 models/ 与配置 → 切换引擎目录（旧目录保留）</div>
+            <div class="inline-group mt-8">
+              <span class="caption nowrap">部署根目录:</span>
+              <input id="base-deploy-dir" type="text" class="input" placeholder="留空 = 当前底座同级 basalt-engines/（其下创建 版本 子目录）" />
+              <button id="btn-browse-deploy-dir" class="btn btn-secondary btn-sm nowrap">浏览</button>
+            </div>
+            <div id="base-progress-bar" class="indeterminate-bar hidden"></div>
+            <div id="base-status-text" class="caption mt-8">就绪。点击「一键部署底座」开始。</div>
+            <pre id="base-log" class="code-box" style="max-height:150px"></pre>
+          </div>
+
+          <div class="card header-card">
+            <div class="card-header-row">
+              <span>已安装底座（扫描 · 卸载）</span>
+              <div class="row-actions">
+                <span id="base-scan-hint" class="caption">扫描当前底座同级、basalt-engines/ 与自定义部署根目录</span>
+                <button id="btn-scan-bases" class="btn btn-secondary btn-sm">扫描底座</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="fluent-table" id="bases-table">
+                <thead>
+                  <tr>
+                    <th>版本</th>
+                    <th>分支</th>
+                    <th>目录</th>
+                    <th>体积</th>
+                    <th>状态</th>
+                    <th style="width:170px">操作</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div id="base-scan-empty" class="caption mt-8">点击「扫描底座」查找本机已安装的 Basalt 底座。</div>
+          </div>
+
           <div class="card stack-card">
+            <div class="inline-group">
+              <span class="caption nowrap">模型保存目录:</span>
+              <input id="dl-models-dir" type="text" class="input" placeholder="留空 = 当前底座 models/ 目录；自定义后模型列表合并显示两处" />
+              <button id="btn-browse-models-dir" class="btn btn-secondary btn-sm nowrap">浏览</button>
+            </div>
             <div class="inline-group">
               <span class="caption nowrap">精选仓库:</span>
               <select id="dl-preset-repo" class="select">
