@@ -697,7 +697,7 @@ function renderModelsTable() {
     const inUse = m.filename.toLowerCase() === curName;
     const armed = modelUninstallArmed === m.full_path;
     tr.innerHTML = `
-      <td>${m.filename}${inUse ? '<span class="badge badge-running" style="margin-left:6px">使用中</span>' : ""}</td>
+      <td><div class="model-file-cell"><span class="model-file-name">${m.filename}</span>${inUse ? '<span class="badge badge-running">使用中</span>' : ""}</div></td>
       <td>${m.bpw_tag}</td>
       <td>${m.size_gib.toFixed(2)} GiB</td>
       <td><span class="fit-pill ${fit.cls}">${fit.text}</span></td>

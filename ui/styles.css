@@ -423,6 +423,11 @@ html[data-theme="light"] .inline-alert { color: #92400E; }
 html[data-theme="light"] .badge-running { color: #047857; }
 html[data-theme="light"] .badge-starting { color: #B45309; }
 
+/* 模型文件单元格：文件名 + 「使用中」徽章同行排列，徽章不换行 */
+.model-file-cell { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
+.model-file-name { white-space: nowrap; }
+.model-file-cell .badge { flex-shrink: 0; white-space: nowrap; }
+
 /* Forms */
 .form-grid {
   display: grid;
