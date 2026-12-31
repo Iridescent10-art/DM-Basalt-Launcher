@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent_probe;
+mod client_sync;
 mod config;
 mod deployer;
 mod downloader;
 mod engine;
+mod lan_firewall;
 mod monitor;
 mod selfupdate;
 mod updater;
@@ -277,6 +279,10 @@ async fn save_launcher_settings(
     let mica = new_settings.mica_enabled;
     let theme = new_settings.theme_mode.clone();
     let health = check_basalt_environment(&new_settings.basalt_dir);
+    let sync_basalt_dir = new_settings.basalt_dir.clone();
+    let sync_models_dir = new_settings.models_dir.clone();
+    let sync_provider_id = new_settings.provider_id.clone();
+    let sync_codex_effort = new_settings.codex_reasoning_effort.clone();
     {
         let mut g = state.settings.lock().await;
         *g = new_settings;
@@ -292,6 +298,20 @@ async fn save_launcher_settings(
         } else {
             let _ = window_vibrancy::clear_mica(&win);
         }
+    }
+    {
+        let serve = BasaltServeConfig::load_from_dir(&sync_basalt_dir, &sync_models_dir);
+        let caps = client_sync::ClientCapabilities {
+            vision_enabled: serve.vision_enabled(),
+            reasoning_levels: client_sync::model_reasoning_levels(),
+            default_effort: client_sync::resolve_default_effort(
+                &sync_codex_effort,
+                &serve.reasoning_effort,
+            ),
+            model_alias: serve.alias.clone(),
+            provider_id: sync_provider_id,
+        };
+        let _ = client_sync::sync_all(&caps);
     }
     Ok(health)
 }
@@ -345,8 +365,35 @@ async fn save_serve_config(
     state: State<'_, AppState>,
     cfg: BasaltServeConfig,
 ) -> Result<String, String> {
-    let dir = state.settings.lock().await.basalt_dir.clone();
-    cfg.save_to_dir(&dir)
+    let (dir, provider_id, codex_effort) = {
+        let g = state.settings.lock().await;
+        (
+            g.basalt_dir.clone(),
+            g.provider_id.clone(),
+            g.codex_reasoning_effort.clone(),
+        )
+    };
+    let mut msg = cfg.save_to_dir(&dir)?;
+    let caps = client_sync::ClientCapabilities {
+        vision_enabled: cfg.vision_enabled(),
+        reasoning_levels: client_sync::model_reasoning_levels(),
+        default_effort: client_sync::resolve_default_effort(
+            &codex_effort,
+            &cfg.reasoning_effort,
+        ),
+        model_alias: cfg.alias.clone(),
+        provider_id,
+    };
+    let log = client_sync::sync_all(&caps);
+    if !log.is_empty() {
+        msg.push('\n');
+        msg.push_str(&log.join("\n"));
+    }
+    if lan_firewall::is_lan_host(&cfg.host) && lan_firewall::ensure_lan_firewall(cfg.port) {
+        msg.push('\n');
+        msg.push_str("已修复局域网防火墙（放行服务端口的入站）");
+    }
+    Ok(msg)
 }
 
 #[tauri::command]
@@ -574,6 +621,11 @@ fn list_gh_mirrors() -> Vec<MirrorNode> {
 async fn test_gh_mirrors(state: State<'_, AppState>) -> Result<Vec<MirrorTestResult>, String> {
     let proxy = state.settings.lock().await.effective_proxy();
     Ok(test_mirrors(&proxy).await)
+}
+
+#[tauri::command]
+fn get_app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
 }
 
 #[tauri::command]
@@ -1076,6 +1128,7 @@ fn main() {
             check_update,
             list_gh_mirrors,
             test_gh_mirrors,
+            get_app_version,
             check_launcher_update,
             install_launcher_update,
             list_base_releases,

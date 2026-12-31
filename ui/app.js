@@ -565,8 +565,9 @@ function renderAgentHub() {
   // Render snippet
   const effKey = rawKey || "sk-local";
   const origin = getAgentOrigin();
+  const codexEffort = ($("agent-codex-effort") && $("agent-codex-effort").value) || "xhigh";
   const snippets = {
-    codex: `[model_providers.${pid}]\nname = "${pname}"\nbase_url = "${origin}/v1"\nwire_api = "responses"\n\n[models]\ndefault = "${alias}"\n# Codex config.toml (~/.codex/config.toml)\n# 环境变量如需要可设: OPENAI_API_KEY=${effKey}`,
+    codex: `model_provider = "${pid}"\nmodel = "${pid}/${alias}"\nmodel_reasoning_effort = "${codexEffort}"\n\n[model_providers.${pid}]\nname = "${pname}"\nbase_url = "${origin}/v1"\nwire_api = "responses"\n\n[desktop]\nenabled-reasoning-efforts = ["low", "high", "xhigh", "none"]\n# Codex config.toml (~/.codex/config.toml)\n# 环境变量如需要可设: OPENAI_API_KEY=${effKey}`,
     json: JSON.stringify(
       {
         name: pname,
@@ -979,6 +980,7 @@ function populateSettings(s, sysProxy) {
   $("set-xet-cache").value = s.hf_xet_cache_gb;
   $("agent-provider-id").value = s.provider_id || "custom";
   $("agent-provider-name").value = s.provider_name || deriveProviderName(serveCfg?.model);
+  $("agent-codex-effort").value = s.codex_reasoning_effort || "xhigh";
   $("set-auto-check-update").checked = s.launcher_auto_check !== false;
   $("set-auto-popup-update").checked = Boolean(s.launcher_auto_popup);
   setMirrorSelectValue(s.gh_mirror_node || "auto");
@@ -1220,6 +1222,7 @@ async function saveSettingsNow() {
     hf_xet_cache_gb: Number($("set-xet-cache").value) || 18,
     provider_id: $("agent-provider-id").value.trim() || "custom",
     provider_name: $("agent-provider-name").value.trim(),
+    codex_reasoning_effort: $("agent-codex-effort").value || "xhigh",
     gh_mirror_node: $("set-gh-mirror").value || "auto",
     launcher_auto_check: $("set-auto-check-update").checked,
     launcher_auto_popup: $("set-auto-popup-update").checked,
@@ -1237,6 +1240,9 @@ async function saveSettingsNow() {
 }
 
 async function bootstrap() {
+  invoke("get_app_version")
+    .then((v) => { const el = $("app-version-badge"); if (el) el.textContent = "v" + v; })
+    .catch(() => {});
   const win = getCurrentWindow();
   $("win-min").addEventListener("click", () => win.hide()); // 最小化到系统托盘
   $("win-max").addEventListener("click", () => win.toggleMaximize());
@@ -1328,6 +1334,7 @@ async function bootstrap() {
   $("agent-provider-name").addEventListener("change", saveSettingsNow);
   $("agent-provider-id").addEventListener("input", () => renderAgentHub());
   $("agent-provider-id").addEventListener("change", saveSettingsNow);
+  $("agent-codex-effort").addEventListener("change", () => { renderAgentHub(); saveSettingsNow(); });
 
   $("btn-copy-name").addEventListener("click", () => copyText($("agent-provider-name").value.trim(), "名称"));
   $("btn-copy-full-model").addEventListener("click", () => {

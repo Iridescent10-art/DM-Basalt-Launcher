@@ -238,6 +238,7 @@ pub struct LauncherSettings {
     pub hf_xet_cache_gb: u32,
     pub provider_id: String,
     pub provider_name: String,
+    pub codex_reasoning_effort: String, // Codex 客户端默认思考强度（模型端档位：none/low/high/xhigh）
     pub custom_presets: Vec<CustomPreset>,
     pub close_action: String, // ask | minimize | exit
     pub gh_mirror_node: String, // auto | ghproxy | ghfast | ghproxy_pub | direct
@@ -263,6 +264,7 @@ impl Default for LauncherSettings {
             hf_xet_cache_gb: 18,
             provider_id: "custom".to_string(),
             provider_name: String::new(),
+            codex_reasoning_effort: "xhigh".to_string(),
             custom_presets: Vec::new(),
             close_action: "ask".to_string(),
             gh_mirror_node: "auto".to_string(),
@@ -753,6 +755,12 @@ impl BasaltServeConfig {
         fs::write(&cfg_path, format!("{}\n", text))
             .map_err(|e| format!("写入 basalt_config.json 失败: {}", e))?;
         Ok(cfg_path.to_string_lossy().to_string())
+    }
+
+    /// Whether the vision/multimodal capability is enabled (anything other than off/empty).
+    pub fn vision_enabled(&self) -> bool {
+        let v = self.vision.trim();
+        !v.is_empty() && !v.eq_ignore_ascii_case("off")
     }
 }
 

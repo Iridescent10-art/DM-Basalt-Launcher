@@ -210,6 +210,19 @@
               </div>
             </div>
 
+            <div class="agent-row">
+              <label class="agent-label" for="agent-codex-effort">Codex 思考强度</label>
+              <div class="agent-control">
+                <select id="agent-codex-effort" class="select">
+                  <option value="none">none — 关闭思考</option>
+                  <option value="low">low — 轻量思考</option>
+                  <option value="high">high — 深度思考</option>
+                  <option value="xhigh" selected>xhigh — 极高思考（模型端顶档）</option>
+                </select>
+                <div class="caption mt-6">写入 Codex 配置片段的 model_reasoning_effort 与可选档位（与模型端一致：none / low / high / xhigh）</div>
+              </div>
+            </div>
+
             <div class="agent-row agent-row-top">
               <div class="agent-label" style="padding-top:7px">Base URL</div>
               <div class="agent-control stack-sm">
@@ -913,6 +926,9 @@
 
   <!-- Fluent InfoBar Toast Container -->
   <div id="toast-container" class="toast-container"></div>
+
+  <!-- 左下角启动器版本号 -->
+  <div id="app-version-badge" class="version-badge"></div>
 
   <script src="app.js"></script>
 </body>
