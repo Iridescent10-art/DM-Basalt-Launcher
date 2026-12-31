@@ -18,6 +18,29 @@ use crate::config::effective_models_dir;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const CANCELLED: &str = "__DEPLOY_CANCELLED__";
 
+/// 同一时间只允许一个底座原地更新任务，避免并发覆盖与临时目录冲突。
+static UPDATE_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct UpdateBusyGuard;
+
+impl UpdateBusyGuard {
+    fn acquire() -> Result<Self, String> {
+        if UPDATE_BUSY
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("已有底座更新任务正在进行中，请稍候".to_string());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for UpdateBusyGuard {
+    fn drop(&mut self) {
+        UPDATE_BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DeployReport {
     pub basalt_dir: String,
@@ -71,6 +94,11 @@ fn dir_is_empty(p: &Path) -> bool {
         Ok(mut d) => d.next().is_none(),
         Err(_) => true,
     }
+}
+
+/// 在底座根目录写入版本标记文件 .basalt_version，用于后续部署 / 更新时判断版本。
+fn write_version_marker(base: &Path, tag: &str) {
+    let _ = fs::write(base.join(".basalt_version"), tag.as_bytes());
 }
 
 fn mklink_junction(link: &Path, target: &Path) -> bool {
@@ -341,7 +369,10 @@ pub async fn deploy_base(
         }
         let _ = fs::remove_file(&zip_path);
         emit_log(&app, "[清理] 已删除临时 zip 包");
+        write_version_marker(&target, &info.tag);
     }
+    // 已存在完整底座时也补写版本标记，供后续原地更新判断
+    write_version_marker(&target, &info.tag);
 
     let cur = Path::new(current_dir.trim());
     let same_dir = cur == target.as_path();
@@ -673,6 +704,18 @@ fn branch_from_name(name: &str) -> String {
     }
 }
 
+/// 从底座目录名推断 updater 使用的分支 id（official / ada / ampere）。
+pub fn branch_id_from_name(name: &str) -> String {
+    let low = name.to_lowercase();
+    if low.contains("-ada") {
+        "ada".to_string()
+    } else if low.contains("-ampere") {
+        "ampere".to_string()
+    } else {
+        "official".to_string()
+    }
+}
+
 /// 扫描本机已安装的底座：当前底座本身、其同级目录、basalt-engines/ 与自定义部署根目录。
 pub fn scan_engine_bases(current_basalt_dir: &str, custom_root: &str) -> Vec<EngineBaseInfo> {
     let cur = Path::new(current_basalt_dir.trim());
@@ -761,8 +804,14 @@ pub fn scan_engine_bases(current_basalt_dir: &str, custom_root: &str) -> Vec<Eng
             let models_linked = fs::symlink_metadata(p.join("models"))
                 .map(|m| is_reparse_point(&m))
                 .unwrap_or(false);
+            // 原地更新后目录名可能仍是旧版本号；优先显示 .basalt_version 标记
+            let version = fs::read_to_string(p.join(".basalt_version"))
+                .map(|s| s.trim().to_string())
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| parse_engine_version(&name));
             EngineBaseInfo {
-                version: parse_engine_version(&name),
+                version,
                 branch: branch_from_name(&name),
                 name,
                 path: p.to_string_lossy().to_string(),
@@ -997,9 +1046,73 @@ fn copy_tree_over(src: &Path, dst: &Path, skip: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// Update the *current* base in place: download the latest release of `branch` and overlay its
-/// engine files onto `base_dir`, keeping models/, .venv and basalt_config.json untouched.
-/// Stops a running model service before replacing files and restarts it afterwards.
+/// 原地更新时替换引擎文件：保留 models/.venv/配置；bin 目录保留旧 DLL（如 cuBLAS 13），
+/// 其余发布包目录整体替换（先删旧再拷贝），避免旧版本残留文件。
+fn replace_engine_tree(root: &Path, base: &Path, preserve: &[&str]) -> Result<(), String> {
+    let entries = fs::read_dir(root)
+        .map_err(|e| format!("读取新版本目录 {} 失败: {}", root.display(), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if preserve.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        let sp = entry.path();
+        if !sp.is_dir() {
+            // 顶层文件由 copy_tree_over 直接覆盖
+            continue;
+        }
+        let dst = base.join(&name);
+        if name.eq_ignore_ascii_case("bin") {
+            // 只清理旧 bin 中“新版本没有且不是 DLL”的文件/目录，保留 cuBLAS 等运行时 DLL
+            let new_names: Vec<String> = fs::read_dir(&sp)
+                .map(|d| {
+                    d.flatten()
+                        .map(|e| e.file_name().to_string_lossy().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if dst.is_dir() {
+                let old_entries =
+                    fs::read_dir(&dst).map_err(|e| format!("读取旧 bin 失败: {}", e))?;
+                for oe in old_entries {
+                    let oe = oe.map_err(|e| e.to_string())?;
+                    let oname = oe.file_name().to_string_lossy().to_string();
+                    let is_dll = oname.to_lowercase().ends_with(".dll");
+                    if is_dll || new_names.iter().any(|n| n.eq_ignore_ascii_case(&oname)) {
+                        continue;
+                    }
+                    let p = oe.path();
+                    let md = fs::symlink_metadata(&p)
+                        .map_err(|e| format!("读取 {} 失败: {}", p.display(), e))?;
+                    if md.is_dir() || md.file_attributes() & 0x10 != 0 {
+                        remove_tree_no_follow(&p)
+                            .map_err(|e| format!("清理旧文件失败 {}: {}", p.display(), e))?;
+                    } else {
+                        fs::remove_file(&p)
+                            .map_err(|e| format!("清理旧文件失败 {}: {}", p.display(), e))?;
+                    }
+                }
+            }
+            continue;
+        }
+        if let Ok(md) = fs::symlink_metadata(&dst) {
+            if md.is_dir() || md.file_attributes() & 0x10 != 0 {
+                remove_tree_no_follow(&dst)
+                    .map_err(|e| format!("清理旧目录失败 {}: {}", dst.display(), e))?;
+            } else {
+                fs::remove_file(&dst)
+                    .map_err(|e| format!("清理旧文件失败 {}: {}", dst.display(), e))?;
+            }
+        }
+    }
+    copy_tree_over(root, base, preserve)
+}
+
+/// Update an installed base in place: download the latest (or `tag`) release of `branch` and
+/// replace its engine files in `base_dir`, keeping models/, .venv, config and runtime DLLs.
+/// Stops a running model service before replacing files and restarts it afterwards only when
+/// `restart_service` is true (i.e. the updated base is the current base).
 pub async fn update_base_in_place(
     app: AppHandle,
     mgr: DownloadManager,
@@ -1011,32 +1124,65 @@ pub async fn update_base_in_place(
     host: String,
     port: u16,
     open_webui: bool,
+    tag: String,
+    restart_service: bool,
 ) -> Result<UpdateBaseReport, String> {
+    let _guard = UpdateBusyGuard::acquire()?;
     let base = PathBuf::from(&base_dir);
     let exe = base.join("bin").join("basalt.exe");
     if !exe.is_file() {
         return Err(format!(
-            "当前引擎目录不是有效的底座（缺少 {}）",
+            "目标目录不是有效的底座（缺少 {}）",
             exe.display()
         ));
     }
+    let branch = if branch.trim().is_empty() {
+        branch_id_from_name(base.file_name().and_then(|n| n.to_str()).unwrap_or(""))
+    } else {
+        branch.trim().to_string()
+    };
     mgr.deploy_token.store(false, Ordering::Relaxed);
     let old_version = exe_version(&exe);
     emit_log(
         &app,
-        format!("[原地更新] 当前底座: {}（{}）", base_dir, old_version),
+        format!("[原地更新] 目标底座: {}（{}）", base_dir, old_version),
     );
-    let info = check_branch_update(branch.clone(), proxy.clone()).await?;
+    let info = fetch_branch_release(&branch, tag.trim(), &proxy).await?;
     if info.win_asset_url.is_empty() {
         return Err(format!(
-            "{} 的最新 Release 没有 Windows x64 zip 包",
-            info.label
+            "{} 的 Release {} 没有 Windows x64 zip 包",
+            info.label, info.tag
         ));
+    }
+    // 已是目标版本则直接跳过下载（目录名版本或上次写入的标记均可判断）
+    let marker = fs::read_to_string(base.join(".basalt_version"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let name_version = parse_engine_version(
+        base.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+    );
+    if marker == info.tag || (marker.is_empty() && name_version == info.tag) {
+        write_version_marker(&base, &info.tag);
+        let message = format!(
+            "{} 已是最新版本 {}，无需更新（{}）",
+            info.label, info.tag, base_dir
+        );
+        emit_log(&app, format!("[检查] {}", message));
+        return Ok(UpdateBaseReport {
+            basalt_dir: base_dir,
+            branch: info.branch,
+            label: info.label,
+            tag: info.tag,
+            old_version: old_version.clone(),
+            new_version: old_version,
+            restarted: false,
+            message,
+        });
     }
     emit_log(
         &app,
         format!(
-            "[原地更新] {} 最新 Release: {}（{}）",
+            "[原地更新] {} Release: {}（{}）",
             info.label, info.tag, info.repo
         ),
     );
@@ -1056,7 +1202,7 @@ pub async fn update_base_in_place(
     );
     emit_progress(&app, format!("正在下载 {} ...", info.tag));
 
-    let tmp = std::env::temp_dir().join("basalt-base-update");
+    let tmp = std::env::temp_dir().join(format!("basalt-base-update-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| format!("创建临时目录失败: {}", e))?;
     let zip_path = tmp.join("release.zip");
@@ -1071,7 +1217,7 @@ pub async fn update_base_in_place(
     let root =
         locate_engine_root(&stage).ok_or_else(|| "压缩包中未找到 bin/basalt.exe".to_string())?;
 
-    let was_running = engine.status().await.state != "stopped";
+    let was_running = restart_service && engine.status().await.state != "stopped";
     if was_running {
         emit_progress(&app, "正在停止模型服务...".to_string());
         engine.stop(&app).await;
@@ -1080,12 +1226,16 @@ pub async fn update_base_in_place(
         &app,
         "正在原地替换底座文件（保留配置 / 模型 / 虚拟环境）...".to_string(),
     );
-    copy_tree_over(
-        &root,
-        &base,
-        &["models", ".venv", "basalt_config.json", "launcher_settings.json"],
-    )?;
+    let preserve = &[
+        "models",
+        ".venv",
+        "basalt_config.json",
+        "launcher_settings.json",
+        ".basalt_version",
+    ];
+    replace_engine_tree(&root, &base, preserve)?;
     let _ = fs::remove_dir_all(&tmp);
+    write_version_marker(&base, &info.tag);
     let new_version = exe_version(&exe);
 
     let mut restarted = false;

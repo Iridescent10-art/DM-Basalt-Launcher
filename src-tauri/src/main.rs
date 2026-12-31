@@ -497,6 +497,62 @@ async fn update_base_in_place(
         host,
         port,
         auto_open,
+        String::new(),
+        true,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn update_engine_base(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    branch: String,
+    tag: Option<String>,
+) -> Result<deployer::UpdateBaseReport, String> {
+    let target = path.trim().to_string();
+    if target.is_empty() {
+        return Err("未指定要更新的底座目录".to_string());
+    }
+    let (proxy, current, mirror_node, host, port, auto_open) = {
+        let g = state.settings.lock().await;
+        let cfg = BasaltServeConfig::load_from_dir(&g.basalt_dir, &g.models_dir);
+        (
+            g.effective_proxy(),
+            g.basalt_dir.clone(),
+            g.gh_mirror_node.clone(),
+            cfg.host,
+            cfg.port,
+            g.auto_open_webui,
+        )
+    };
+    let is_current = match (fs::canonicalize(&current), fs::canonicalize(&target)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    let branch_id = if branch.trim().is_empty() {
+        let name = Path::new(&target)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        deployer::branch_id_from_name(name)
+    } else {
+        branch
+    };
+    run_update_base_in_place(
+        app,
+        state.downloader.clone(),
+        state.engine.clone(),
+        target,
+        branch_id,
+        proxy,
+        mirror_node,
+        host,
+        port,
+        auto_open,
+        tag.unwrap_or_default(),
+        is_current,
     )
     .await
 }
@@ -825,6 +881,7 @@ fn main() {
             list_base_releases,
             deploy_base,
             update_base_in_place,
+            update_engine_base,
             cancel_base_deploy,
             scan_engine_bases,
             uninstall_engine_base,

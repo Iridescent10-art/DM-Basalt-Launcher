@@ -17,6 +17,8 @@ let dlActive = false;
 let logLines = [];
 let engineBases = [];
 let uninstallArmed = null; // 卸载二次确认：已点过一次的底座路径
+let updateArmed = null; // 更新二次确认：已点过一次的底座路径
+let baseUpdatingPath = null; // 正在原地更新的底座路径
 let modelUninstallArmed = null; // 模型卸载二次确认：已点过一次的模型 full_path
 let launcherUpdate = null; // 启动器最新版本信息
 let mirrorNodes = []; // GitHub 下载节点列表
@@ -121,6 +123,13 @@ function fmtBaseSize(mib) {
   return mib >= 1024 ? `${(mib / 1024).toFixed(2)} GiB` : `${Math.round(mib)} MiB`;
 }
 
+function branchIdForBase(branch) {
+  const b = String(branch || "").toLowerCase();
+  if (b.includes("ada")) return "ada";
+  if (b.includes("ampere")) return "ampere";
+  return "official";
+}
+
 function renderBasesTable() {
   const tbody = document.querySelector("#bases-table tbody");
   if (!tbody) return;
@@ -131,7 +140,7 @@ function renderBasesTable() {
     return;
   }
   empty.textContent =
-    "共有 " + engineBases.length + " 个底座；卸载底座会删除引擎文件，但会保留模型数据（真实 models 目录会迁移到同级 basalt-models 并设为自定义模型目录；被其它底座 junction 引用的目录原位保留），模型可在模型列表中单独卸载；服务运行中需先停止服务，当前底座卸载后自动切换到其它已安装底座。";
+    "共有 " + engineBases.length + " 个底座；「更新」会在原目录原地替换引擎文件（保留模型 / 配置 / 虚拟环境）；卸载底座会删除引擎文件，但会保留模型数据（真实 models 目录会迁移到同级 basalt-models 并设为自定义模型目录；被其它底座 junction 引用的目录原位保留），模型可在模型列表中单独卸载；服务运行中需先停止服务，当前底座卸载后自动切换到其它已安装底座。";
   for (const b of engineBases) {
     const tr = document.createElement("tr");
     const status = b.is_current
@@ -140,11 +149,16 @@ function renderBasesTable() {
         ? '<span class="fit-pill">可选 · 保留数据卸载</span>'
         : '<span class="fit-pill">可选</span>';
     const armed = uninstallArmed === b.path;
+    const armedUpdate = updateArmed === b.path;
+    const updating = baseUpdatingPath === b.path;
+    const busy = !!baseUpdatingPath;
     const safePath = b.path.replace(/"/g, "&quot;");
+    const branchId = branchIdForBase(b.branch);
     const switchBtn = b.is_current
       ? ""
-      : `<button class="btn btn-primary btn-sm btn-switch-base" data-path="${safePath}">切换</button>`;
-    const action = `<div class="row-actions">${switchBtn}<button class="btn ${armed ? "btn-primary" : "btn-secondary"} btn-sm btn-uninstall-base" data-path="${safePath}">${armed ? "再次点击确认" : b.shared_data ? "卸载(保留数据)" : "卸载"}</button></div>`;
+      : `<button class="btn btn-primary btn-sm btn-switch-base" data-path="${safePath}" ${busy ? "disabled" : ""}>切换</button>`;
+    const updateBtn = `<button class="btn ${armedUpdate ? "btn-primary" : "btn-secondary"} btn-sm btn-update-base" data-path="${safePath}" data-branch="${branchId}" ${busy ? "disabled" : ""}>${updating ? "更新中..." : armedUpdate ? "再次点击确认更新" : "更新"}</button>`;
+    const action = `<div class="row-actions">${updateBtn}${switchBtn}<button class="btn ${armed ? "btn-primary" : "btn-secondary"} btn-sm btn-uninstall-base" data-path="${safePath}" ${busy ? "disabled" : ""}>${armed ? "再次点击确认" : b.shared_data ? "卸载(保留数据)" : "卸载"}</button></div>`;
     tr.innerHTML = `
       <td>${b.version}</td>
       <td>${b.branch}</td>
@@ -160,6 +174,7 @@ function renderBasesTable() {
       const path = btn.dataset.path;
       if (uninstallArmed !== path) {
         uninstallArmed = path;
+        updateArmed = null;
         renderBasesTable();
         return;
       }
@@ -181,6 +196,20 @@ function renderBasesTable() {
         console.error("refresh after uninstall failed:", e);
       }
       await scanEngineBases();
+    });
+  });
+  tbody.querySelectorAll(".btn-update-base").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (baseUpdatingPath) return;
+      const path = btn.dataset.path;
+      if (updateArmed !== path) {
+        updateArmed = path;
+        uninstallArmed = null;
+        renderBasesTable();
+        return;
+      }
+      updateArmed = null;
+      await updateEngineBase(path, btn.dataset.branch || "");
     });
   });
   tbody.querySelectorAll(".btn-switch-base").forEach((btn) => {
@@ -212,12 +241,46 @@ async function scanEngineBases() {
   try {
     engineBases = await invoke("scan_engine_bases");
     uninstallArmed = null;
+    updateArmed = null;
     const t = new Date().toLocaleTimeString();
     $("base-scan-hint").textContent = `上次扫描 ${t} · 共 ${engineBases.length} 个底座`;
     renderBasesTable();
   } catch (e) {
     $("base-scan-hint").textContent = "扫描失败";
     showToast("扫描底座失败", String(e), "error", 4000);
+  }
+}
+
+// 原地更新指定已安装底座（保留目录 / 配置 / 模型 / venv）
+async function updateEngineBase(path, branch) {
+  if (baseUpdatingPath) return;
+  baseUpdatingPath = path;
+  updateArmed = null;
+  uninstallArmed = null;
+  renderBasesTable();
+  $("base-progress-bar").classList.remove("hidden");
+  $("base-log").textContent = "";
+  $("btn-cancel-base").disabled = false;
+  $("base-status-text").textContent = `正在检查 ${getBranchLabel(branch)} 最新版本...`;
+  try {
+    const rep = await invoke("update_engine_base", { path, branch, tag: "" });
+    $("base-status-text").textContent = rep.message;
+    showToast("底座更新完成", rep.message, "success", 6000);
+    try {
+      await refreshAfterDeploy();
+    } catch (e) {
+      console.error("refresh after base update failed:", e);
+    }
+  } catch (e) {
+    const msg = String(e);
+    $("base-status-text").textContent = "底座更新失败: " + msg;
+    showToast("底座更新失败", msg, "error", 6000);
+  } finally {
+    baseUpdatingPath = null;
+    $("btn-cancel-base").disabled = true;
+    $("base-progress-bar").classList.add("hidden");
+    updateArmed = null;
+    await scanEngineBases();
   }
 }
 

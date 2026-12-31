@@ -529,13 +529,13 @@
               <button id="btn-browse-deploy-dir" class="btn btn-secondary btn-sm nowrap">浏览</button>
             </div>
             <div id="base-progress-bar" class="indeterminate-bar hidden"></div>
-            <div id="base-status-text" class="caption mt-8">就绪。点击「安装所选版本」会在新目录安装底座（多版本共存）；要原地更新当前底座请用「引擎与设置」页的「原地更新底座到最新版」。</div>
+            <div id="base-status-text" class="caption mt-8">就绪。点击「安装所选版本」会在新目录安装底座（多版本共存）；要原地更新已有底座，请在下方「已安装底座」列表点击对应行的「更新」。</div>
             <pre id="base-log" class="code-box" style="max-height:150px"></pre>
           </div>
 
           <div class="card header-card">
             <div class="card-header-row">
-              <span>已安装底座（扫描 · 卸载）</span>
+              <span>已安装底座（扫描 · 更新 · 卸载）</span>
               <div class="row-actions">
                 <span id="base-scan-hint" class="caption">扫描当前底座同级、basalt-engines/ 与自定义部署根目录</span>
                 <button id="btn-scan-bases" class="btn btn-secondary btn-sm">扫描底座</button>
@@ -550,7 +550,7 @@
                     <th>目录</th>
                     <th>体积</th>
                     <th>状态</th>
-                    <th style="width:170px">操作</th>
+                    <th style="width:260px">操作</th>
                   </tr>
                 </thead>
                 <tbody></tbody>
