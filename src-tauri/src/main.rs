@@ -6,6 +6,7 @@ mod deployer;
 mod downloader;
 mod engine;
 mod monitor;
+mod selfupdate;
 mod updater;
 
 use agent_probe::{probe_protocols, test_model_chat, ModelTestResult, ProtocolProbeResult};
@@ -25,7 +26,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tokio::sync::Mutex;
-use updater::{check_branch_update, list_branches, BranchMeta, ReleaseInfo};
+use updater::{
+    check_branch_update, list_branches, list_branch_releases, mirror_nodes, test_mirrors,
+    BranchMeta, MirrorNode, MirrorTestResult, ReleaseInfo, ReleaseVersionInfo,
+};
 
 struct AppState {
     settings: Arc<Mutex<LauncherSettings>>,
@@ -306,20 +310,72 @@ async fn check_update(
 }
 
 #[tauri::command]
+fn list_gh_mirrors() -> Vec<MirrorNode> {
+    mirror_nodes()
+}
+
+#[tauri::command]
+async fn test_gh_mirrors(state: State<'_, AppState>) -> Result<Vec<MirrorTestResult>, String> {
+    let proxy = state.settings.lock().await.effective_proxy();
+    Ok(test_mirrors(&proxy).await)
+}
+
+#[tauri::command]
+async fn check_launcher_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<selfupdate::LauncherUpdateInfo, String> {
+    let proxy = state.settings.lock().await.effective_proxy();
+    let current = app.package_info().version.to_string();
+    selfupdate::check_launcher_update(&proxy, &current).await
+}
+
+#[tauri::command]
+async fn install_launcher_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let (proxy, node) = {
+        let g = state.settings.lock().await;
+        (g.effective_proxy(), g.gh_mirror_node.clone())
+    };
+    let current = app.package_info().version.to_string();
+    let msg = selfupdate::install_launcher_update(&proxy, &node, &current).await?;
+    // Let the command response reach the UI, then exit so the helper script can replace the exe.
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        app2.exit(0);
+    });
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn list_base_releases(
+    state: State<'_, AppState>,
+    branch: String,
+) -> Result<Vec<ReleaseVersionInfo>, String> {
+    let proxy = state.settings.lock().await.effective_proxy();
+    list_branch_releases(&branch, &proxy).await
+}
+
+#[tauri::command]
 async fn deploy_base(
     app: AppHandle,
     state: State<'_, AppState>,
     branch: String,
     custom_root: String,
+    tag: String,
 ) -> Result<DeployReport, String> {
     let root_arg = custom_root.trim().to_string();
-    let (proxy, current) = {
+    let (proxy, current, mirror_node) = {
         let mut g = state.settings.lock().await;
         let proxy = g.effective_proxy();
         let current = g.basalt_dir.clone();
+        let mirror_node = g.gh_mirror_node.clone();
         g.deploy_root = root_arg.clone();
         let _ = g.save();
-        (proxy, current)
+        (proxy, current, mirror_node)
     };
     let report = run_deploy_base(
         app.clone(),
@@ -329,6 +385,8 @@ async fn deploy_base(
         branch,
         proxy,
         root_arg,
+        tag,
+        mirror_node,
     )
     .await
     .map_err(|e| {
@@ -555,6 +613,11 @@ fn main() {
             start_model_download,
             cancel_model_download,
             check_update,
+            list_gh_mirrors,
+            test_gh_mirrors,
+            check_launcher_update,
+            install_launcher_update,
+            list_base_releases,
             deploy_base,
             cancel_base_deploy,
             scan_engine_bases,

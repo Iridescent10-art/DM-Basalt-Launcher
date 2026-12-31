@@ -18,6 +18,8 @@ let logLines = [];
 let engineBases = [];
 let uninstallArmed = null; // 卸载二次确认：已点过一次的底座路径
 let modelUninstallArmed = null; // 模型卸载二次确认：已点过一次的模型 full_path
+let launcherUpdate = null; // 启动器最新版本信息
+let mirrorNodes = []; // GitHub 下载节点列表
 
 // Agent Hub state
 let activeProto = "openai"; // openai | responses | anthropic
@@ -111,6 +113,15 @@ async function refreshAfterDeploy() {
   renderEngineStatus(bundle.engine_status);
   renderAgentHub();
   await scanEngineBases();
+  await loadMirrorNodes();
+  if (appSettings.launcher_auto_check !== false) {
+    checkLauncherUpdate(true).then((info) => {
+      if (info?.has_update) {
+        showToast("发现启动器新版本", `v${info.latest}（当前 v${info.current}）`, "info", 5000);
+        if (appSettings.launcher_auto_popup) showLauncherUpdateModal(info);
+      }
+    });
+  }
 }
 
 // ===== 已安装底座扫描 / 卸载 =====
@@ -137,7 +148,11 @@ function renderBasesTable() {
         ? '<span class="fit-pill">可选 · 保留数据卸载</span>'
         : '<span class="fit-pill">可选</span>';
     const armed = uninstallArmed === b.path;
-    const action = `<button class="btn ${armed ? "btn-primary" : "btn-secondary"} btn-sm btn-uninstall-base" data-path="${b.path.replace(/"/g, "&quot;")}">${armed ? "再次点击确认" : b.shared_data ? "卸载(保留数据)" : "卸载"}</button>`;
+    const safePath = b.path.replace(/"/g, "&quot;");
+    const switchBtn = b.is_current
+      ? ""
+      : `<button class="btn btn-primary btn-sm btn-switch-base" data-path="${safePath}">切换</button>`;
+    const action = `<div class="row-actions">${switchBtn}<button class="btn ${armed ? "btn-primary" : "btn-secondary"} btn-sm btn-uninstall-base" data-path="${safePath}">${armed ? "再次点击确认" : b.shared_data ? "卸载(保留数据)" : "卸载"}</button></div>`;
     tr.innerHTML = `
       <td>${b.version}</td>
       <td>${b.branch}</td>
@@ -167,6 +182,29 @@ function renderBasesTable() {
         showToast("卸载失败", String(e), "error", 5000);
       }
       await scanEngineBases();
+    });
+  });
+  tbody.querySelectorAll(".btn-switch-base").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (engineStatus.state !== "stopped") {
+        return showToast("服务运行中", "请先停止服务再切换底座", "warn", 4000);
+      }
+      const path = btn.dataset.path;
+      try {
+        appSettings = { ...appSettings, basalt_dir: path };
+        await invoke("save_launcher_settings", { newSettings: appSettings });
+        $("set-basalt-dir").value = path;
+        serveCfg = await invoke("load_serve_config");
+        localModels = await invoke("refresh_models");
+        populateConfigForm(serveCfg);
+        renderModelsTable();
+        renderHome();
+        renderAgentHub();
+        showToast("已切换底座", path, "success", 4000);
+        await scanEngineBases();
+      } catch (e) {
+        showToast("切换底座失败", String(e), "error", 5000);
+      }
     });
   });
 }
@@ -824,8 +862,30 @@ function populateSettings(s, sysProxy) {
   $("set-xet-cache").value = s.hf_xet_cache_gb;
   $("agent-provider-id").value = s.provider_id || "custom";
   $("agent-provider-name").value = s.provider_name || deriveProviderName(serveCfg?.model);
+  $("set-auto-check-update").checked = s.launcher_auto_check !== false;
+  $("set-auto-popup-update").checked = Boolean(s.launcher_auto_popup);
+  setMirrorSelectValue(s.gh_mirror_node || "auto");
   applyTheme(s.theme_mode, s.accent_color, s.mica_enabled);
   updateBranchBadge();
+}
+
+function setMirrorSelectValue(v) {
+  const sel = $("set-gh-mirror");
+  if (!sel) return;
+  sel.value = Array.from(sel.options).some((o) => o.value === v) ? v : "auto";
+}
+
+async function loadMirrorNodes() {
+  try {
+    mirrorNodes = await invoke("list_gh_mirrors");
+    const sel = $("set-gh-mirror");
+    sel.innerHTML = mirrorNodes
+      .map((n) => `<option value="${n.id}" title="${n.desc || ""}">${n.label}</option>`)
+      .join("");
+    setMirrorSelectValue(appSettings?.gh_mirror_node || "auto");
+  } catch (e) {
+    /* 镜像节点列表获取失败时保持默认选项 */
+  }
 }
 
 async function applyPreset(preset) {
@@ -891,6 +951,9 @@ async function saveSettingsNow() {
     hf_xet_cache_gb: Number($("set-xet-cache").value) || 18,
     provider_id: $("agent-provider-id").value.trim() || "custom",
     provider_name: $("agent-provider-name").value.trim(),
+    gh_mirror_node: $("set-gh-mirror").value || "auto",
+    launcher_auto_check: $("set-auto-check-update").checked,
+    launcher_auto_popup: $("set-auto-popup-update").checked,
   };
   $("set-custom-proxy").disabled = appSettings.proxy_mode !== "custom";
   applyTheme(appSettings.theme_mode, appSettings.accent_color, appSettings.mica_enabled);
@@ -1299,6 +1362,100 @@ async function bootstrap() {
   $("set-custom-proxy").addEventListener("change", saveSettingsNow);
   $("set-xet-conc").addEventListener("change", saveSettingsNow);
   $("set-xet-cache").addEventListener("change", saveSettingsNow);
+  $("set-gh-mirror").addEventListener("change", saveSettingsNow);
+  $("set-auto-check-update").addEventListener("change", saveSettingsNow);
+  $("set-auto-popup-update").addEventListener("change", saveSettingsNow);
+
+  // ===== 启动器自更新 & 镜像测速 =====
+  function showLauncherUpdateModal(info) {
+    $("update-modal-title").textContent = `发现新版本 v${info.latest}`;
+    $("update-modal-text").textContent = `当前版本 v${info.current} · 发布于 ${info.published_at}`;
+    $("update-modal-notes").textContent = info.notes || "";
+    $("update-modal").classList.remove("hidden");
+  }
+  async function checkLauncherUpdate(silent = false) {
+    $("btn-launcher-update").disabled = true;
+    $("launcher-update-text").textContent = "正在检查启动器更新...";
+    try {
+      const info = await invoke("check_launcher_update");
+      launcherUpdate = info;
+      $("launcher-version").textContent = `v${info.current}`;
+      $("btn-launcher-install").disabled = !info.has_update;
+      $("launcher-update-text").textContent = info.has_update
+        ? `发现新版本 v${info.latest}（当前 v${info.current}，发布于 ${info.published_at}）`
+        : `已是最新版本 v${info.current}`;
+      if (!silent) {
+        showToast(
+          info.has_update ? "发现启动器新版本" : "启动器已是最新",
+          info.has_update ? `v${info.latest}（当前 v${info.current}）` : `当前 v${info.current}`,
+          info.has_update ? "info" : "success",
+          4000
+        );
+      }
+      return info;
+    } catch (e) {
+      $("launcher-update-text").textContent = String(e);
+      if (!silent) showToast("检查启动器更新失败", String(e), "error", 5000);
+      return null;
+    } finally {
+      $("btn-launcher-update").disabled = false;
+    }
+  }
+  async function doInstallLauncherUpdate() {
+    $("btn-launcher-install").disabled = true;
+    $("update-modal-install").disabled = true;
+    $("launcher-update-text").textContent = "正在下载新版本并准备重启...";
+    try {
+      const msg = await invoke("install_launcher_update");
+      showToast("启动器更新", msg, "success", 5000);
+      $("launcher-update-text").textContent = msg;
+      $("update-modal").classList.add("hidden");
+    } catch (e) {
+      $("launcher-update-text").textContent = String(e);
+      showToast("启动器更新失败", String(e), "error", 6000);
+      $("btn-launcher-install").disabled = false;
+      $("update-modal-install").disabled = false;
+    }
+  }
+  $("btn-launcher-update").addEventListener("click", async () => {
+    const info = await checkLauncherUpdate(false);
+    if (info?.has_update && appSettings.launcher_auto_popup) showLauncherUpdateModal(info);
+  });
+  $("btn-launcher-install").addEventListener("click", doInstallLauncherUpdate);
+  $("update-modal-install").addEventListener("click", doInstallLauncherUpdate);
+  $("update-modal-later").addEventListener("click", () => $("update-modal").classList.add("hidden"));
+  $("update-modal-open").addEventListener("click", () => {
+    if (launcherUpdate?.html_url) invoke("open_external", { target: launcherUpdate.html_url });
+  });
+  $("btn-test-mirrors").addEventListener("click", async () => {
+    const btn = $("btn-test-mirrors");
+    btn.disabled = true;
+    $("mirror-test-text").textContent = "正在并发测速全部节点...";
+    try {
+      const res = await invoke("test_gh_mirrors");
+      $("mirror-test-text").textContent = res
+        .map((r) =>
+          r.ok
+            ? `${r.label}: ${r.latency_ms}ms · ${Math.round(r.speed_kbps)} KB/s`
+            : `${r.label}: 不可用（${r.error}）`
+        )
+        .join("  |  ");
+      const ok = res.filter((r) => r.ok);
+      if (ok.length) {
+        const best = ok.reduce((a, b) => (b.speed_kbps > a.speed_kbps ? b : a));
+        $("set-gh-mirror").value = best.id;
+        await saveSettingsNow();
+        showToast("测速完成", `已选用最快节点: ${best.label} (${Math.round(best.speed_kbps)} KB/s)`, "success", 4000);
+      } else {
+        showToast("测速失败", "所有镜像节点均不可用", "error", 4000);
+      }
+    } catch (e) {
+      $("mirror-test-text").textContent = String(e);
+      showToast("镜像测速失败", String(e), "error", 4000);
+    } finally {
+      btn.disabled = false;
+    }
+  });
   document.querySelectorAll(".swatch").forEach((sw) => {
     sw.addEventListener("click", () => {
       appSettings.accent_color = sw.dataset.color;
@@ -1367,20 +1524,51 @@ async function bootstrap() {
   });
 
   // ===== 一键部署底座 (引擎运行时) =====
-  $("btn-deploy-base").addEventListener("click", async () => {
+  function resolveBaseBranch() {
     let branch = $("base-branch").value;
     if (branch === "auto") {
       const arch = lastHwSnap?.gpu_arch || "other";
       branch = arch === "blackwell" ? "official" : arch === "ampere" ? "ampere" : "ada";
     }
+    return branch;
+  }
+  async function loadBaseVersions() {
+    const branch = resolveBaseBranch();
+    const sel = $("base-version");
+    const prev = sel.value;
+    sel.innerHTML = '<option value="">最新版 (latest)</option>';
+    $("base-version-hint").textContent = "正在获取版本列表...";
+    try {
+      const list = await invoke("list_base_releases", { branch });
+      for (const r of list) {
+        const opt = document.createElement("option");
+        opt.value = r.tag;
+        opt.textContent = `${r.tag}${r.prerelease ? " (预发布)" : ""} · ${r.published_at}`;
+        sel.appendChild(opt);
+      }
+      sel.value = list.some((r) => r.tag === prev) ? prev : "";
+      $("base-version-hint").textContent = `共 ${list.length} 个可安装版本`;
+    } catch (e) {
+      $("base-version-hint").textContent = String(e);
+      showToast("获取版本列表失败", String(e), "error", 4000);
+    }
+  }
+  $("btn-list-versions").addEventListener("click", loadBaseVersions);
+  $("base-branch").addEventListener("change", () => {
+    $("base-version").innerHTML = '<option value="">最新版 (latest)</option>';
+    $("base-version-hint").textContent = "";
+  });
+  $("btn-deploy-base").addEventListener("click", async () => {
+    const branch = resolveBaseBranch();
     const customRoot = $("base-deploy-dir").value.trim();
+    const tag = $("base-version").value || "";
     $("btn-deploy-base").disabled = true;
     $("btn-cancel-base").disabled = false;
     $("base-progress-bar").classList.remove("hidden");
     $("base-log").textContent = "";
     $("base-status-text").textContent = `正在部署 ${getBranchLabel(branch)} 底座...`;
     try {
-      const rep = await invoke("deploy_base", { branch, customRoot });
+      const rep = await invoke("deploy_base", { branch, customRoot, tag });
       $("base-status-text").textContent = rep.message;
       showToast("底座部署完成", rep.message, "success", 5000);
       await refreshAfterDeploy();
@@ -1521,6 +1709,15 @@ async function bootstrap() {
   renderEngineStatus(bundle.engine_status);
   renderAgentHub();
   await scanEngineBases();
+  await loadMirrorNodes();
+  if (appSettings.launcher_auto_check !== false) {
+    checkLauncherUpdate(true).then((info) => {
+      if (info?.has_update) {
+        showToast("发现启动器新版本", `v${info.latest}（当前 v${info.current}）`, "info", 5000);
+        if (appSettings.launcher_auto_popup) showLauncherUpdateModal(info);
+      }
+    });
+  }
 }
 
 bootstrap().catch((err) => {

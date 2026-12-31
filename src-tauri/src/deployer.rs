@@ -10,7 +10,9 @@ use tokio::io::AsyncWriteExt;
 
 use crate::downloader::DownloadManager;
 use crate::engine::EngineManager;
-use crate::updater::check_branch_update;
+use crate::updater::{
+    apply_mirror, check_branch_update, fetch_branch_release, mirror_label, resolve_download_mirror,
+};
 use crate::config::effective_models_dir;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -240,20 +242,41 @@ pub async fn deploy_base(
     branch: String,
     proxy: String,
     custom_root: String,
+    tag: String,
+    mirror_node: String,
 ) -> Result<DeployReport, String> {
     mgr.deploy_token.store(false, Ordering::Relaxed);
-    let info = check_branch_update(branch, proxy.clone()).await?;
+    let tag = tag.trim().to_string();
+    let info = if tag.is_empty() {
+        check_branch_update(branch, proxy.clone()).await?
+    } else {
+        fetch_branch_release(&branch, &tag, &proxy).await?
+    };
     if info.win_asset_url.is_empty() {
         return Err(format!(
-            "{} 的最新 Release 没有 Windows x64 zip 包",
-            info.label
+            "{} 的 Release {} 没有 Windows x64 zip 包",
+            info.label, info.tag
         ));
     }
+    let (node_id, prefix) = resolve_download_mirror(&proxy, &mirror_node).await;
+    let dl_url = apply_mirror(&prefix, &info.win_asset_url);
     emit_log(
         &app,
         format!(
-            "[GitHub] {} 最新 Release: {} ({})",
+            "[GitHub] {} Release: {} ({})",
             info.label, info.tag, info.repo
+        ),
+    );
+    emit_log(
+        &app,
+        format!(
+            "[镜像] 下载节点: {} · {}",
+            mirror_label(&node_id),
+            if prefix.is_empty() {
+                "GitHub 官方直连".to_string()
+            } else {
+                dl_url.clone()
+            }
         ),
     );
     emit_progress(&app, "正在解析下载链接...".to_string());
@@ -290,7 +313,7 @@ pub async fn deploy_base(
         }
         emit_progress(&app, "正在请求下载...".to_string());
         let written =
-            download_zip(&info.win_asset_url, &zip_path, &proxy, &mgr.deploy_token, &app).await?;
+            download_zip(&dl_url, &zip_path, &proxy, &mgr.deploy_token, &app).await?;
         zip_mib = written as f64 / 1048576.0;
         emit_log(
             &app,

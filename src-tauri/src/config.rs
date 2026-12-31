@@ -215,6 +215,9 @@ pub struct LauncherSettings {
     pub provider_name: String,
     pub custom_presets: Vec<CustomPreset>,
     pub close_action: String, // ask | minimize | exit
+    pub gh_mirror_node: String, // auto | ghproxy | ghfast | ghproxy_pub | direct
+    pub launcher_auto_check: bool,
+    pub launcher_auto_popup: bool,
 }
 
 impl Default for LauncherSettings {
@@ -237,6 +240,9 @@ impl Default for LauncherSettings {
             provider_name: String::new(),
             custom_presets: Vec::new(),
             close_action: "ask".to_string(),
+            gh_mirror_node: "auto".to_string(),
+            launcher_auto_check: true,
+            launcher_auto_popup: false,
         }
     }
 }

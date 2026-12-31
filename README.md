@@ -7,6 +7,8 @@
 - **一键部署底座**：按显卡架构自动匹配（或手动选择）官方 Basalt（RTX 50 系）/ Basalt-Ada（RTX 40 系）/ Basalt-Ampere（RTX 30 系）分支，拉取其 GitHub Release 的 Windows x64 包 → 流式下载 → 解压 → 自动用 junction 挂载现有 `models/`、`.venv`，复制 `basalt_config.json`，补齐旧底座 `bin` 中的 cuBLAS 13 运行时 DLL → 切换引擎目录并停止旧服务。
 - **自定义路径**：底座部署根目录、模型保存目录均可自定义（留空为默认）；配置自定义模型目录后，模型列表会合并显示底座 `models/` 与自定义目录中的模型。
 - **底座扫描与卸载**：扫描已安装的底座（当前 / 旧版本），支持卸载（服务停止时当前底座也可卸载，卸载后自动切换到其它底座）。卸载不会跟随 junction 删除链接目标；底座中的真实 `models/` 目录会迁移保留为同级 `basalt-models` 并登记为自定义模型目录。
+- **底座版本选择**：部署时可「获取版本列表」，从所选分支的 Release 中手动挑选底座版本（默认最新版），也可随时在已安装底座列表中「切换」到任意旧版本。
+- **版本更新与镜像优选**：启动器可从 GitHub 检测 DM-Basalt-Launcher 最新 Release 并一键更新（自动下载、替换、重启）；支持启动时自动检查与自动弹出更新窗口。下载加速节点支持智能测速优选 / GH-Proxy / GHFast / GHProxy / GitHub 官方直连，可「立即测速优选」并用于底座包与启动器更新下载。
 - **模型下载**：Hugging Face 原生 `hf_xet` 分块并发下载（需安装 `uv`）；可配置下载镜像源（官方 huggingface.co / hf-mirror.com / 自定义）；可打开模型仓库页与底座发布页；页面会显示已安装模型及模型位置。
 - **模型独立卸载**：模型列表每行可单独卸载（二次确认），服务运行中不可卸载。
 - **智能硬件预设 & 自定义预设**：根据显存与内存推荐启动参数（默认 128K 上下文）；支持保存自定义预设与配置 JSON 导入 / 导出。
@@ -28,7 +30,7 @@
 cd src-tauri
 cargo build --release
 cd ..
-.\build_release.ps1   # 生成 dist/DM-Basalt-Launcher-v2.0-win-x64.zip
+.\build_release.ps1   # 生成 dist/DM-Basalt-Launcher-v2.1-win-x64.zip
 ```
 
 ## 系统要求

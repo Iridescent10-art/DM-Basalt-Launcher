@@ -511,6 +511,14 @@
             </div>
             <div class="caption">拉取所选分支最新 GitHub Release 的 Windows x64 包 → 流式下载 → 解压到部署根目录（默认 basalt-engines/）→ 自动用 junction 挂载现有 models/ 与配置 → 切换引擎目录（旧目录保留）</div>
             <div class="inline-group mt-8">
+              <span class="caption nowrap">底座版本:</span>
+              <select id="base-version" class="select select-mid" style="width:280px">
+                <option value="">最新版 (latest)</option>
+              </select>
+              <button id="btn-list-versions" class="btn btn-secondary btn-sm nowrap">获取版本列表</button>
+              <span id="base-version-hint" class="caption"></span>
+            </div>
+            <div class="inline-group mt-8">
               <span class="caption nowrap">部署根目录:</span>
               <input id="base-deploy-dir" type="text" class="input" placeholder="留空 = 当前底座同级 basalt-engines/（其下创建 版本 子目录）" />
               <button id="btn-browse-deploy-dir" class="btn btn-secondary btn-sm nowrap">浏览</button>
@@ -650,6 +658,52 @@
               <button id="btn-apply-dir" class="btn btn-primary">应用</button>
             </div>
             <div id="set-health-row" class="health-row"></div>
+          </div>
+
+          <div class="card header-card">
+            <div class="card-header">版本更新与镜像优选</div>
+            <div class="setting-list">
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">启动器版本</div>
+                  <div class="caption">从 GitHub 检测 DM-Basalt-Launcher 最新 Release 并一键更新（当前版本 <span id="launcher-version">—</span>）</div>
+                </div>
+                <div class="row-actions">
+                  <button id="btn-launcher-update" class="btn btn-primary btn-sm">检查更新</button>
+                  <button id="btn-launcher-install" class="btn btn-primary btn-sm" disabled>一键更新并重启</button>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div id="launcher-update-text" class="caption">点击「检查更新」查询启动器最新版本。</div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">下载加速节点</div>
+                  <div class="caption">GitHub Release（底座包 / 启动器更新）下载使用的镜像节点</div>
+                </div>
+                <div class="row-actions">
+                  <select id="set-gh-mirror" class="select select-mid" style="width:300px"></select>
+                  <button id="btn-test-mirrors" class="btn btn-secondary btn-sm">立即测速优选</button>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div id="mirror-test-text" class="caption"></div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">启动时自动检查更新</div>
+                  <div class="caption">打开软件后自动在后台检测 GitHub 最新版本</div>
+                </div>
+                <label class="fluent-switch"><input id="set-auto-check-update" type="checkbox" /><span class="slider"></span></label>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">发现新版本时自动弹出更新窗口</div>
+                  <div class="caption">关闭则仅用横幅和通知条提示</div>
+                </div>
+                <label class="fluent-switch"><input id="set-auto-popup-update" type="checkbox" /><span class="slider"></span></label>
+              </div>
+            </div>
           </div>
 
           <div class="card header-card">
@@ -804,6 +858,20 @@
       <div class="row-actions" style="justify-content:flex-end;margin-top:14px">
         <button id="preset-modal-cancel" class="btn btn-secondary">取消</button>
         <button id="preset-modal-ok" class="btn btn-primary">保存预设</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Launcher Update Modal -->
+  <div id="update-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div id="update-modal-title" class="modal-title">发现新版本</div>
+      <div id="update-modal-text" class="caption"></div>
+      <pre id="update-modal-notes" class="code-box" style="max-height:160px;margin-top:8px"></pre>
+      <div class="row-actions" style="justify-content:flex-end;margin-top:14px">
+        <button id="update-modal-later" class="btn btn-secondary">稍后</button>
+        <button id="update-modal-open" class="btn btn-secondary">打开发布页</button>
+        <button id="update-modal-install" class="btn btn-primary">一键更新并重启</button>
       </div>
     </div>
   </div>
