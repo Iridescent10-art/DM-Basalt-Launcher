@@ -403,7 +403,7 @@ async fn install_launcher_update(
         (g.effective_proxy(), g.gh_mirror_node.clone())
     };
     let current = app.package_info().version.to_string();
-    let outcome = selfupdate::install_launcher_update(&proxy, &node, &current).await?;
+    let outcome = selfupdate::install_launcher_update(&proxy, &node, &current, &app).await?;
     // Only exit (so the helper script can swap the exe) when a restart was really scheduled;
     // a "no update available" result must keep the app running.
     if outcome.restart_scheduled {

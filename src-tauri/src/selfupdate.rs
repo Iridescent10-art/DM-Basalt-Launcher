@@ -3,7 +3,8 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
 
 use crate::updater::{
@@ -175,16 +176,57 @@ pub struct UpdateInstallOutcome {
     pub restart_scheduled: bool,
 }
 
+/// Progress payload emitted while downloading the new launcher exe.
+#[derive(Debug, Clone, Serialize)]
+pub struct LauncherUpdateProgress {
+    pub active: bool,
+    pub node: String,
+    pub downloaded: u64,
+    pub total: u64,
+    pub percent: f64,
+    pub speed_mbs: f64,
+}
+
+fn emit_update_progress(app: &AppHandle, node: &str, total: u64, expected: u64, start: Instant) {
+    let secs = start.elapsed().as_secs_f64().max(0.001);
+    let _ = app.emit(
+        "launcher-update-progress",
+        LauncherUpdateProgress {
+            active: true,
+            node: node.to_string(),
+            downloaded: total,
+            total: expected,
+            percent: if expected > 0 {
+                (total as f64 / expected as f64 * 100.0).min(100.0)
+            } else {
+                0.0
+            },
+            speed_mbs: (total as f64 / secs) / (1024.0 * 1024.0),
+        },
+    );
+}
+
 /// Download `url` into `dest`, validating against the expected asset size
 /// (0 = skip validation). Returns the number of bytes written. A mismatched or
 /// empty download is treated as a failure so the caller can fall back to another node.
 async fn download_update_exe(
     proxy: &str,
+    bypass: bool,
     url: &str,
     dest: &Path,
     expected_size: u64,
+    app: &AppHandle,
+    node_label: &str,
 ) -> Result<u64, String> {
-    let client = gh_client(proxy, Duration::from_secs(600))?;
+    let client = if bypass {
+        reqwest::Client::builder()
+            .user_agent("Basalt-Launcher/2.0")
+            .timeout(Duration::from_secs(600))
+            .build()
+            .map_err(|e| e.to_string())?
+    } else {
+        gh_client(proxy, Duration::from_secs(600))?
+    };
     let mut resp = client
         .get(url)
         .send()
@@ -193,18 +235,30 @@ async fn download_update_exe(
     if !resp.status().is_success() {
         return Err(format!("下载返回状态: {}", resp.status()));
     }
+    let total_expected = if expected_size > 0 {
+        expected_size
+    } else {
+        resp.content_length().unwrap_or(0)
+    };
     let _ = fs::remove_file(dest);
     let mut file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| format!("创建更新文件失败: {}", e))?;
     let mut total = 0u64;
+    let start = Instant::now();
+    let mut last_emit = Instant::now();
     while let Some(chunk) = resp.chunk().await.map_err(|e| format!("下载更新中断: {}", e))? {
         file.write_all(&chunk)
             .await
             .map_err(|e| format!("写入更新文件失败: {}", e))?;
         total += chunk.len() as u64;
+        if last_emit.elapsed().as_millis() >= 150 {
+            last_emit = Instant::now();
+            emit_update_progress(app, node_label, total, total_expected, start);
+        }
     }
     drop(file);
+    emit_update_progress(app, node_label, total, total_expected, start);
     if total == 0 {
         let _ = fs::remove_file(dest);
         return Err("未收到任何数据".to_string());
@@ -225,6 +279,7 @@ pub async fn install_launcher_update(
     proxy: &str,
     mirror_node: &str,
     current: &str,
+    app: &AppHandle,
 ) -> Result<UpdateInstallOutcome, String> {
     let data = fetch_latest_release(proxy).await?;
     let info = parse_update(current, &data);
@@ -243,32 +298,35 @@ pub async fn install_launcher_update(
     let _ = fs::remove_file(&dest);
 
     // Build an ordered list of candidate sources: the selected mirror first, then
-    // GitHub direct, then every other mirror node. Deduplicated by prefix so a
-    // failing / mis-serving node never blocks the update.
+    // GitHub direct (true no-proxy bypass), then every other mirror node.
+    // Deduplicated by prefix so a failing / mis-serving node never blocks the update.
     let (sel_node, sel_prefix) = resolve_download_mirror(proxy, mirror_node).await;
-    let mut candidates: Vec<(String, String)> = Vec::new();
+    let mut candidates: Vec<(String, String, bool)> = Vec::new();
     let mut seen_prefixes: Vec<String> = Vec::new();
-    let mut add_candidate = |label: String, prefix: String| {
-        if seen_prefixes.iter().any(|p| p == &prefix) {
+    let mut add_candidate = |label: String, prefix: String, bypass: bool| {
+        if !bypass && seen_prefixes.iter().any(|p| p == &prefix) {
             return;
         }
-        seen_prefixes.push(prefix.clone());
-        candidates.push((label, apply_mirror(&prefix, &info.exe_url)));
+        if !bypass {
+            seen_prefixes.push(prefix.clone());
+        }
+        candidates.push((label, apply_mirror(&prefix, &info.exe_url), bypass));
     };
-    add_candidate(mirror_label(&sel_node), sel_prefix.clone());
-    add_candidate("GitHub 官方直连".to_string(), String::new());
+    add_candidate(mirror_label(&sel_node), sel_prefix.clone(), false);
+    add_candidate("GitHub 官方直连".to_string(), String::new(), true);
     for m in mirror_nodes() {
         if m.id == "auto" {
             continue;
         }
-        add_candidate(mirror_label(&m.id), m.prefix.clone());
+        add_candidate(mirror_label(&m.id), m.prefix.clone(), false);
     }
 
     let mut last_err = String::new();
     let mut used_label = String::new();
     let candidate_count = candidates.len();
-    for (label, url) in candidates {
-        match download_update_exe(proxy, &url, &dest, info.exe_size).await {
+    for (label, url, bypass) in candidates {
+        emit_update_progress(app, &label, 0, info.exe_size, Instant::now());
+        match download_update_exe(proxy, bypass, &url, &dest, info.exe_size, app, &label).await {
             Ok(_) => {
                 used_label = label;
                 break;

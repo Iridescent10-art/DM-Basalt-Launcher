@@ -1116,10 +1116,14 @@ async function doInstallLauncherUpdate() {
   $("btn-launcher-install").disabled = true;
   $("update-modal-install").disabled = true;
   $("launcher-update-text").textContent = "正在下载新版本并准备重启...";
+  $("launcher-update-progress-wrap").classList.remove("hidden");
+  $("launcher-update-progress-bar").style.width = "0%";
+  $("launcher-update-progress-text").textContent = "准备下载...";
   try {
     const msg = await invoke("install_launcher_update");
     showToast("启动器更新", msg, "success", 5000);
     $("launcher-update-text").textContent = msg;
+    $("launcher-update-progress-wrap").classList.add("hidden");
     $("update-modal").classList.add("hidden");
     // If nothing was scheduled (e.g. already up to date), the app stays running: re-enable.
     if (/已是最新/.test(msg)) {
@@ -1128,10 +1132,27 @@ async function doInstallLauncherUpdate() {
     }
   } catch (e) {
     $("launcher-update-text").textContent = String(e);
+    $("launcher-update-progress-wrap").classList.add("hidden");
     showToast("启动器更新失败", String(e), "error", 6000);
     $("btn-launcher-install").disabled = false;
     $("update-modal-install").disabled = false;
   }
+}
+
+// 启动器更新下载进度条
+function setupLauncherUpdateProgress() {
+  listen("launcher-update-progress", (e) => {
+    const p = e.payload;
+    const wrap = $("launcher-update-progress-wrap");
+    const bar = $("launcher-update-progress-bar");
+    const txt = $("launcher-update-progress-text");
+    if (!wrap || !p || !p.active) return;
+    wrap.classList.remove("hidden");
+    bar.style.width = `${Math.max(0, Math.min(100, Math.round(p.percent)))}%`;
+    const mb = (p.downloaded / (1024 * 1024)).toFixed(1);
+    const tot = p.total > 0 ? (p.total / (1024 * 1024)).toFixed(1) : "?";
+    txt.textContent = `${p.node} · ${mb} / ${tot} MB · ${p.speed_mbs.toFixed(1)} MB/s`;
+  });
 }
 
 async function applyPreset(preset) {
@@ -1239,6 +1260,7 @@ async function bootstrap() {
     try { await invoke("exit_app"); } catch (e) { /* app is exiting */ }
   });
   listen("close-requested", () => $("close-modal").classList.remove("hidden"));
+  setupLauncherUpdateProgress();
   $("nav-toggle-btn").addEventListener("click", () => $("sidebar").classList.toggle("collapsed"));
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => switchPage(btn.dataset.page));
