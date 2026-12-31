@@ -13,7 +13,6 @@ use crate::updater::{
 
 const LAUNCHER_REPO: &str = "Iridescent10-art/DM-Basalt-Launcher";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LauncherUpdateInfo {
@@ -374,7 +373,9 @@ pub async fn install_launcher_update(
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null())
-    .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    // 注意：不能加 DETACHED_PROCESS——无 stdio 的 detached 进程会让 powershell
+    // 直接退出而不执行 -File 脚本（实机复现）；CREATE_NO_WINDOW 已足够避免闪黑窗。
+    .creation_flags(CREATE_NO_WINDOW);
     cmd.spawn().map_err(|e| format!("启动更新脚本失败: {}", e))?;
     Ok(UpdateInstallOutcome {
         message: format!(
