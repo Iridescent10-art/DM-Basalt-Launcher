@@ -152,7 +152,9 @@ fn ps_quote(s: &str) -> String {
 }
 
 /// PowerShell script: wait for the old launcher process to exit, swap in the new exe, start it again.
-fn build_update_script(pid: u32, src: &Path, dst: &Path) -> String {
+/// Written to a .ps1 file and launched with -File (more robust than an inline -Command), with
+/// step logging to update.log so a failed swap can be diagnosed.
+fn build_update_script(pid: u32, src: &Path, dst: &Path, log: &Path) -> String {
     let dst_dir = ps_quote(
         &dst
             .parent()
@@ -161,8 +163,20 @@ fn build_update_script(pid: u32, src: &Path, dst: &Path) -> String {
     );
     let src = ps_quote(&src.to_string_lossy());
     let dst = ps_quote(&dst.to_string_lossy());
+    let log = ps_quote(&log.to_string_lossy());
     format!(
-        "$ErrorActionPreference='SilentlyContinue'; $deadline=(Get-Date).AddSeconds(60); while ((Get-Process -Id {pid} -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {{ Start-Sleep -Milliseconds 250 }}; Start-Sleep -Milliseconds 500; for ($i=0; $i -lt 120; $i++) {{ try {{ Copy-Item -LiteralPath '{src}' -Destination '{dst}' -Force -ErrorAction Stop; break }} catch {{ Start-Sleep -Milliseconds 400 }} }}; try {{ Start-Process -FilePath '{dst}' -WorkingDirectory '{dst_dir}' -ErrorAction Stop }} catch {{ Start-Process -FilePath '{dst}' }}; Start-Sleep -Milliseconds 400; Remove-Item -LiteralPath '{src}' -ErrorAction SilentlyContinue"
+        "$ErrorActionPreference='SilentlyContinue';\n\
+$deadline=(Get-Date).AddSeconds(60);\n\
+while ((Get-Process -Id {pid} -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {{ Start-Sleep -Milliseconds 250 }}\n\
+\"[wait] done $(Get-Date)\" | Out-File -FilePath '{log}' -Append -Encoding utf8;\n\
+Start-Sleep -Milliseconds 500;\n\
+$ok=$false;\n\
+for ($i=0; $i -lt 120; $i++) {{ try {{ Copy-Item -LiteralPath '{src}' -Destination '{dst}' -Force -ErrorAction Stop; $ok=$true; break }} catch {{ Start-Sleep -Milliseconds 400 }} }};\n\
+\"[copy] ok=$ok $(Get-Date)\" | Out-File -FilePath '{log}' -Append -Encoding utf8;\n\
+try {{ Start-Process -FilePath '{dst}' -WorkingDirectory '{dst_dir}' -ErrorAction Stop }} catch {{ Start-Process -FilePath '{dst}' }};\n\
+\"[start] $(Get-Date)\" | Out-File -FilePath '{log}' -Append -Encoding utf8;\n\
+Start-Sleep -Milliseconds 400;\n\
+Remove-Item -LiteralPath '{src}' -ErrorAction SilentlyContinue"
     )
 }
 
@@ -343,7 +357,10 @@ pub async fn install_launcher_update(
 
     let current_exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {}", e))?;
     let pid = std::process::id();
-    let script = build_update_script(pid, &dest, &current_exe);
+    let log_path = dir.join("update.log");
+    let script = build_update_script(pid, &dest, &current_exe, &log_path);
+    let ps1_path = dir.join("update.ps1");
+    let _ = fs::write(&ps1_path, &script);
     let mut cmd = std::process::Command::new("powershell");
     cmd.args([
         "-NoProfile",
@@ -351,8 +368,8 @@ pub async fn install_launcher_update(
         "Bypass",
         "-WindowStyle",
         "Hidden",
-        "-Command",
-        &script,
+        "-File",
+        &ps1_path.to_string_lossy(),
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::null())
