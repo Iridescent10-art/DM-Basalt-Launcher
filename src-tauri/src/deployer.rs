@@ -1023,19 +1023,21 @@ fn exe_version(exe: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn copy_tree_over(src: &Path, dst: &Path, skip: &[&str]) -> Result<(), String> {
+/// 把新版本目录覆盖复制到目标目录。`skip_top` 只匹配 `src` 顶层条目（models/、.venv/、
+/// 配置文件等），不能递归匹配子目录名，否则会误跳过 `serve/models`、`docs/models` 这类同名子包。
+fn copy_tree_over(src: &Path, dst: &Path, skip_top: &[&str]) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("创建目录 {} 失败: {}", dst.display(), e))?;
     let entries = fs::read_dir(src).map_err(|e| format!("读取目录 {} 失败: {}", src.display(), e))?;
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name().to_string_lossy().to_string();
-        if skip.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+        if skip_top.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
             continue;
         }
         let sp = entry.path();
         let dp = dst.join(&name);
         if sp.is_dir() {
-            copy_tree_over(&sp, &dp, skip)?;
+            copy_tree_over(&sp, &dp, &[])?;
         } else {
             if let Some(parent) = dp.parent() {
                 let _ = fs::create_dir_all(parent);
