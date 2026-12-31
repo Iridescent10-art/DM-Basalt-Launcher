@@ -649,6 +649,13 @@ impl BasaltServeConfig {
                 }
             }
         }
+        // The engine refuses to start when api-key sits in basalt_config.json, so the
+        // key lives in a sidecar file; fall back to it when the JSON has no key.
+        if cfg.api_key.trim().is_empty() {
+            if let Ok(text) = fs::read_to_string(Path::new(basalt_dir).join("engine_api_key.txt")) {
+                cfg.api_key = text.lines().next().unwrap_or("").trim().to_string();
+            }
+        }
         cfg
     }
 
@@ -733,9 +740,6 @@ impl BasaltServeConfig {
         if !host.is_empty() && host != "127.0.0.1" {
             srv.insert("host".into(), Value::String(host.to_string()));
         }
-        if !self.api_key.trim().is_empty() {
-            srv.insert("api-key".into(), Value::String(self.api_key.trim().into()));
-        }
         for (k, v) in &self.extra_server_fields {
             if !srv.contains_key(k) {
                 srv.insert(k.clone(), v.clone());
@@ -754,6 +758,14 @@ impl BasaltServeConfig {
         let text = serde_json::to_string_pretty(&self.to_basalt_json()).map_err(|e| e.to_string())?;
         fs::write(&cfg_path, format!("{}\n", text))
             .map_err(|e| format!("写入 basalt_config.json 失败: {}", e))?;
+        let key_path = Path::new(basalt_dir).join("engine_api_key.txt");
+        let key = self.api_key.trim();
+        if key.is_empty() {
+            let _ = fs::remove_file(&key_path);
+        } else {
+            fs::write(&key_path, format!("{}\n", key))
+                .map_err(|e| format!("写入 engine_api_key.txt 失败: {}", e))?;
+        }
         Ok(cfg_path.to_string_lossy().to_string())
     }
 

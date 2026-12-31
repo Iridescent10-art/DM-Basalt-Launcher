@@ -374,6 +374,11 @@ async fn save_serve_config(
         )
     };
     let mut msg = cfg.save_to_dir(&dir)?;
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    if let Some(m) = client_sync::sync_magpie_provider_key(&home, cfg.port, &cfg.api_key) {
+        msg.push('\n');
+        msg.push_str(&m);
+    }
     let caps = client_sync::ClientCapabilities {
         vision_enabled: cfg.vision_enabled(),
         reasoning_levels: client_sync::model_reasoning_levels(),
@@ -408,7 +413,7 @@ async fn import_serve_config(
     path: String,
 ) -> Result<BasaltServeConfig, String> {
     let text = fs::read_to_string(&path).map_err(|e| format!("读取配置失败: {}", e))?;
-    let val: serde_json::Value =
+    let mut val: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("JSON 格式无效: {}", e))?;
     if !val.get("models").map(|v| v.is_array()).unwrap_or(false) {
         return Err("不是有效的 basalt_config.json（缺少 models 数组）".to_string());
@@ -417,8 +422,23 @@ async fn import_serve_config(
         let g = state.settings.lock().await;
         (g.basalt_dir.clone(), g.models_dir.clone())
     };
+    let mut imported_key = String::new();
+    if let Some(srv) = val.get_mut("server").and_then(|v| v.as_object_mut()) {
+        if let Some(k) = srv.remove("api-key") {
+            if let Some(s) = k.as_str() {
+                imported_key = s.trim().to_string();
+            }
+        }
+    }
     let dest = Path::new(&dir).join("basalt_config.json");
-    fs::write(&dest, format!("{}\n", text)).map_err(|e| format!("写入配置失败: {}", e))?;
+    let out = serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?;
+    fs::write(&dest, format!("{}\n", out)).map_err(|e| format!("写入配置失败: {}", e))?;
+    if !imported_key.is_empty() {
+        let _ = fs::write(
+            Path::new(&dir).join("engine_api_key.txt"),
+            format!("{}\n", imported_key),
+        );
+    }
     Ok(BasaltServeConfig::load_from_dir(&dir, &mdir))
 }
 
@@ -430,6 +450,8 @@ async fn start_engine(
 ) -> Result<String, String> {
     let settings = state.settings.lock().await.clone();
     cfg.save_to_dir(&settings.basalt_dir)?;
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let _ = client_sync::sync_magpie_provider_key(&home, cfg.port, &cfg.api_key);
     let model_path = Path::new(&settings.basalt_dir).join(&cfg.model);
     if !model_path.is_file() {
         return Err(format!("模型文件不存在: {}", model_path.display()));

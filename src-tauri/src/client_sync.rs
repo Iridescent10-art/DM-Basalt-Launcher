@@ -120,6 +120,48 @@ pub fn sync_all_with_home(home: &str, caps: &ClientCapabilities) -> Vec<String> 
      Some("已同步 Codex 模型目录 (magpie-models.json)".to_string())
  }
 
+ /// Magpie gateway upstream key: keep provider keys in sync with the engine API key so
+ /// Codex/dsh requests routed through magpie don't 401 once the engine enforces auth.
+ pub fn sync_magpie_provider_key(home: &str, port: u16, api_key: &str) -> Option<String> {
+     let key = api_key.trim();
+     if key.is_empty() {
+         return None;
+     }
+     let path = Path::new(home)
+         .join(".config")
+         .join("magpie")
+         .join("providers.json");
+     let text = fs::read_to_string(&path).ok()?;
+     let mut val: Value = serde_json::from_str(&text).ok()?;
+     let providers = val.get_mut("providers")?.as_array_mut()?;
+     let suffix = format!(":{}", port);
+     let mut updated = false;
+     for p in providers.iter_mut() {
+         let chat = p.get("chat").and_then(|v| v.as_str()).unwrap_or("");
+         let local = chat.contains("127.0.0.1") || chat.contains("localhost");
+         if !local {
+             continue;
+         }
+         let hits_port = match chat.rfind(&suffix) {
+             Some(i) => {
+                 let rest = &chat[i + suffix.len()..];
+                 rest.is_empty() || rest.starts_with('/')
+             }
+             None => false,
+         };
+         if hits_port && p.get("key").and_then(|v| v.as_str()) != Some(key) {
+             p["key"] = json!(key);
+             updated = true;
+         }
+     }
+     if !updated {
+         return None;
+     }
+     let out = serde_json::to_string_pretty(&val).ok()?;
+     fs::write(&path, format!("{}\n", out)).ok()?;
+     Some("已同步 Magpie 上游 API 密钥".to_string())
+ }
+
  /// Codex config.toml: top-level model_reasoning_effort + [desktop] enabled-reasoning-efforts.
  /// Line-based edit preserves comments and unrelated sections.
  fn sync_codex_config_toml(home: &str, caps: &ClientCapabilities) -> Option<String> {

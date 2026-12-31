@@ -239,9 +239,18 @@ impl EngineManager {
         };
         let url = format!("http://{}:{}", display_host, port);
 
-        let mut args = vec!["serve", "--config", "basalt_config.json"];
+        let mut args: Vec<String> = vec![
+            "serve".to_string(),
+            "--config".to_string(),
+            "basalt_config.json".to_string(),
+        ];
+        let key_file = root.join("engine_api_key.txt");
+        if key_file.is_file() {
+            args.push("--api-key-file".to_string());
+            args.push(key_file.to_string_lossy().to_string());
+        }
         if open_webui {
-            args.push("--open");
+            args.push("--open".to_string());
         }
 
         let mut cmd = TokioCommand::new(&exe);
