@@ -1,11 +1,10 @@
 use serde::Serialize;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::Mutex;
 
@@ -145,6 +144,69 @@ impl EngineManager {
         let _ = app.emit("engine-status", st);
     }
 
+    fn create_log_file(path: &Path) -> Result<std::fs::File, String> {
+        let _ = std::fs::remove_file(path);
+        std::fs::File::create(path).map_err(|e| format!("创建引擎日志文件失败: {}", e))
+    }
+
+    /// 尾随日志文件并转发 engine-log 事件。
+    /// 引擎输出重定向到文件而非管道：启动器重启/被强杀不会弄断管道，
+    /// basalt 不会因写日志失败而 panic 退出；引擎存活时重启启动器可自动接管日志。
+    fn spawn_log_tail(path: PathBuf, app: AppHandle, mgr: EngineManager, port_str: String) {
+        tokio::spawn(async move {
+            let mut offset: u64 = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let file = match std::fs::File::open(&path) {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                };
+                use std::io::{BufRead, Seek, SeekFrom};
+                let mut file = file;
+                if file.seek(SeekFrom::Start(offset)).is_err() {
+                    offset = 0;
+                    if file.seek(SeekFrom::Start(0)).is_err() {
+                        continue;
+                    }
+                }
+                let mut reader = std::io::BufReader::new(file);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            offset += n as u64;
+                            let trimmed = line.trim_end_matches(['\r', '\n']);
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let _ = app.emit("engine-log", trimmed);
+                            let low = trimmed.to_lowercase();
+                            if low.contains("listening on")
+                                || low.contains("uvicorn running on")
+                                || low.contains("serving on")
+                                || low.contains(&port_str)
+                            {
+                                let mut changed = false;
+                                {
+                                    let mut g = mgr.inner.lock().await;
+                                    if g.state == "starting" {
+                                        g.state = "running".to_string();
+                                        changed = true;
+                                    }
+                                }
+                                if changed {
+                                    mgr.emit_status(&app).await;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+    }
+
     pub async fn start(
         &self,
         app: AppHandle,
@@ -185,8 +247,8 @@ impl EngineManager {
         let mut cmd = TokioCommand::new(&exe);
         cmd.args(&args)
             .current_dir(root)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::from(Self::create_log_file(&root.join("engine.log"))?))
+            .stderr(Stdio::from(Self::create_log_file(&root.join("engine.err.log"))?))
             .stdin(Stdio::null())
             .env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
@@ -214,68 +276,13 @@ impl EngineManager {
         );
         let _ = app.emit("engine-log", format!("[Launcher] 工作目录: {}", root.display()));
 
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        let mgr_out = self.clone();
-        let app_out = app.clone();
-        let port_str = format!(":{}", port);
-        if let Some(out) = stdout {
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(out).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let low = line.to_lowercase();
-                    let _ = app_out.emit("engine-log", &line);
-                    if low.contains("listening on")
-                        || low.contains("uvicorn running on")
-                        || low.contains("serving on")
-                        || low.contains(&port_str)
-                    {
-                        let mut changed = false;
-                        {
-                            let mut g = mgr_out.inner.lock().await;
-                            if g.state == "starting" {
-                                g.state = "running".to_string();
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            mgr_out.emit_status(&app_out).await;
-                        }
-                    }
-                }
-            });
-        }
-
-        let mgr_err = self.clone();
-        let app_err = app.clone();
-        let port_str2 = format!(":{}", port);
-        if let Some(err) = stderr {
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(err).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let low = line.to_lowercase();
-                    let _ = app_err.emit("engine-log", &line);
-                    if low.contains("listening on")
-                        || low.contains("uvicorn running on")
-                        || low.contains("serving on")
-                        || low.contains(&port_str2)
-                    {
-                        let mut changed = false;
-                        {
-                            let mut g = mgr_err.inner.lock().await;
-                            if g.state == "starting" {
-                                g.state = "running".to_string();
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            mgr_err.emit_status(&app_err).await;
-                        }
-                    }
-                }
-            });
-        }
+        Self::spawn_log_tail(root.join("engine.log"), app.clone(), self.clone(), format!(":{}", port));
+        Self::spawn_log_tail(
+            root.join("engine.err.log"),
+            app.clone(),
+            self.clone(),
+            format!(":{}", port),
+        );
 
         // Health probe + uptime ticker
         let mgr_tick = self.clone();

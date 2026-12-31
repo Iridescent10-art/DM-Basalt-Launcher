@@ -24,10 +24,10 @@ use monitor::collect_snapshot;
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WindowEvent};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tokio::sync::Mutex;
@@ -38,6 +38,61 @@ use updater::{
 
 /// Set while the launcher is exiting for a self-update: keep the model service running.
 static UPDATING: AtomicBool = AtomicBool::new(false);
+
+/// Tray click debouncing: distinguishes single click (floating window) from double click (main window).
+static TRAY_CLICK_SEQ: AtomicU32 = AtomicU32::new(0);
+static TRAY_CLICK_COUNT: AtomicU32 = AtomicU32::new(0);
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn hide_popup(app: &AppHandle) {
+    // Fade out first (popup-hide-start triggers the frontend animation), then actually hide.
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(w) = app2.get_webview_window("popup") {
+            let _ = w.emit("popup-hide-start", ());
+            tokio::time::sleep(Duration::from_millis(130)).await;
+            let _ = w.hide();
+        }
+    });
+}
+
+/// Place the floating window at the bottom-right of the screen (just above the taskbar), mimicking the tray popup position.
+fn position_popup(app: &AppHandle) {
+    let Some(w) = app.get_webview_window("popup") else {
+        return;
+    };
+    let Ok(Some(mon)) = w.primary_monitor() else { return };
+    let Ok(win) = w.outer_size() else { return };
+    let pos = *mon.position();
+    let size = *mon.size();
+    if win.width == 0 || win.height == 0 {
+        return;
+    }
+    let x = pos.x + size.width as i32 - win.width as i32 - 16;
+    let y = pos.y + size.height as i32 - win.height as i32 - 60;
+    let _ = w.set_position(PhysicalPosition::new(x, y));
+}
+
+fn toggle_popup(app: &AppHandle) {
+    let Some(w) = app.get_webview_window("popup") else {
+        return;
+    };
+    if w.is_visible().unwrap_or(false) {
+        let _ = w.hide();
+    } else {
+        position_popup(app);
+        let _ = w.show();
+        let _ = w.set_focus();
+        let _ = w.emit("popup-shown", ());
+    }
+}
 
 struct AppState {
     settings: Arc<Mutex<LauncherSettings>>,
@@ -549,6 +604,40 @@ fn set_close_action(state: State<'_, AppState>, action: String) -> Result<(), St
     g.save()
 }
 
+#[tauri::command]
+async fn engine_status(state: State<'_, AppState>) -> Result<EngineStatusPayload, String> {
+    Ok(state.engine.status().await)
+}
+
+#[tauri::command]
+async fn engine_metrics(url: String) -> Result<serde_json::Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let v: serde_json::Value = client
+        .get(format!("{}/metrics", url.trim_end_matches('/')))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to read engine /metrics: {}", e))?
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse /metrics JSON: {}", e))?;
+    Ok(v)
+}
+
+#[tauri::command]
+fn show_main(app: AppHandle) {
+    show_main_window(&app);
+}
+
+#[tauri::command]
+async fn hw_snapshot(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let dir = state.settings.lock().await.basalt_dir.clone();
+    let snap = tokio::task::spawn_blocking(move || collect_snapshot(&dir)).await.ok();
+    Ok(serde_json::to_value(snap).unwrap_or(serde_json::Value::Null))
+}
+
 fn main() {
     let settings = Arc::new(Mutex::new(LauncherSettings::load()));
     let engine = EngineManager::new();
@@ -628,18 +717,14 @@ fn main() {
                     .expect("tray fallback icon")
                     .to_owned(),
             };
-            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+            let tray_builder = TrayIconBuilder::with_id("main-tray")
                 .icon(tray_icon)
                 .tooltip("DM-Basalt-Launcher")
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "tray_show" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.unminimize();
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
+                        show_main_window(app);
                     }
                     "tray_quit" => {
                         eng_tray.stop_blocking();
@@ -648,6 +733,7 @@ fn main() {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
+                    // Single click: toggle the floating popup window; double click (300ms debounce): open the main window.
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
@@ -655,14 +741,42 @@ fn main() {
                     } = event
                     {
                         let app = tray.app_handle();
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.unminimize();
-                            let _ = w.show();
-                            let _ = w.set_focus();
+                        let seq = TRAY_CLICK_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+                        let n = TRAY_CLICK_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n >= 2 {
+                            // Second click within the debounce window: treat as double-click.
+                            TRAY_CLICK_COUNT.store(0, Ordering::Relaxed);
+                            hide_popup(&app);
+                            show_main_window(&app);
+                        } else {
+                            // First click acts immediately (no lag); a delayed reset
+                            // keeps the next single click from being seen as a double.
+                            toggle_popup(&app);
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                if TRAY_CLICK_SEQ.load(Ordering::Relaxed) == seq
+                                    && TRAY_CLICK_COUNT.load(Ordering::Relaxed) == 1
+                                {
+                                    TRAY_CLICK_COUNT.store(0, Ordering::Relaxed);
+                                }
+                            });
                         }
                     }
                 });
             let _tray = tray_builder.build(app);
+
+            // The popup window intercepts the close request: only hide, do not destroy.
+            if let Some(pw) = app.get_webview_window("popup") {
+                let pw_app = app.handle().clone();
+                pw.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        if let Some(w) = pw_app.get_webview_window("popup") {
+                            let _ = w.hide();
+                        }
+                    }
+                });
+            }
 
             // Background hardware monitor loop
             let app_handle = app.handle().clone();
@@ -717,6 +831,10 @@ fn main() {
             uninstall_model,
             exit_app,
             set_close_action,
+            engine_status,
+            engine_metrics,
+            show_main,
+            hw_snapshot,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Basalt Launcher");

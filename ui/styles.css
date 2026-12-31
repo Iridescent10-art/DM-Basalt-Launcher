@@ -749,6 +749,23 @@ html[data-theme="light"] .pill-status.on { color: #047857; }
 .probe-ep { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
 .probe-detail { font-size: 11.5px; color: var(--text-secondary); word-break: break-word; }
 
+.home-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 10px;
+}
+.home-metric {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.home-metric .v { font-size: 17px; font-weight: 700; color: var(--text-primary); }
+.home-metric .k { font-size: 11.5px; color: var(--text-secondary); }
+
 .snippet-wrap { margin: 14px 18px; }
 .fit-pill {
   display: inline-block;
@@ -793,4 +810,3 @@ html[data-theme="light"] .fit-tight { color: #B45309; }
   border-radius: var(--radius-sm);
 }
 .preset-del:hover { background: rgba(239, 68, 68, 0.16); color: #F87171; }
-

@@ -1518,6 +1518,66 @@ async function bootstrap() {
       showToast("Basalt 服务已就绪", `服务监听在 ${e.payload.url}`, "success", 3500);
     }
   });
+
+  // 启动台引擎指标轮询（与浮窗同源 /metrics）
+  function fmtHM(n) {
+    if (n == null) return "—";
+    const a = Math.abs(n);
+    if (a >= 1e9) return (n / 1e9).toFixed(1) + "B";
+    if (a >= 1e6) return (n / 1e6).toFixed(1) + "M";
+    if (a >= 1e3) return (n / 1e3).toFixed(1) + "K";
+    return String(Math.round(n));
+  }
+  function fmtUptimeHM(s) {
+    if (s == null) return "—";
+    const m = Math.floor(s / 60);
+    const sec = Math.floor(s % 60);
+    return m > 0 ? m + "m " + sec + "s" : sec + "s";
+  }
+  function renderHomeEngineMetrics(m) {
+    const el = $("home-engine-metrics");
+    if (!el) return;
+    const live = m && m.live;
+    const t = m && m.totals;
+    const eng = m && m.engine;
+    const reqs = (m && m.requests) || [];
+    let tok = null;
+    if (live && live.tok_s != null) tok = live.tok_s;
+    else if (reqs[0] && reqs[0].decode_tok_s != null) tok = reqs[0].decode_tok_s;
+    let pfill = null;
+    if (live && live.prefill_tok_s_mean != null) pfill = live.prefill_tok_s_mean;
+    else if (t && t.prompt_ms > 0 && t.prompt > t.reused) pfill = (t.prompt - t.reused) / (t.prompt_ms / 1000);
+    else if (reqs[0] && reqs[0].prompt_ms > 0) pfill = reqs[0].prompt_tokens / (reqs[0].prompt_ms / 1000);
+    const decs = reqs.slice(0, 12).filter((r) => r.decode_tok_s != null).map((r) => r.decode_tok_s);
+    const tiles = [
+      [tok != null ? tok.toFixed(0) + " tok/s" : "—", "解码速度 tok/s"],
+      [t && t.prompt > 0 ? ((t.reused / t.prompt) * 100).toFixed(1) + "%" : "—", "前缀缓存命中率"],
+      [t ? fmtHM(t.requests) : "—", "累计请求"],
+      [engineStatus.state === "running" ? fmtUptimeHM(engineStatus.uptime_secs) : "—", "运行时长"],
+      [live && live.slots ? live.slots.active + " / " + live.slots.total : "—", "活跃槽位"],
+      [decs.length ? (decs.reduce((a, b) => a + b, 0) / decs.length).toFixed(0) + " tok/s" : "—", "平均解码 tok/s"],
+      [pfill != null ? pfill.toFixed(0) + " tok/s" : "—", "预填充 tok/s"],
+      [t ? fmtHM(t.prompt) : "—", "提示词 token 累计"],
+      [t ? fmtHM(t.reused) : "—", "缓存复用 token"],
+      [live && live.kv && live.kv.capacity_tokens ? fmtHM(live.kv.used_tokens) + " / " + fmtHM(live.kv.capacity_tokens) : "—", "KV 上下文"],
+      [eng && eng.engine ? "v" + eng.engine + " · " + (eng.kv || "—") : "—", "引擎版本 / KV 精度"],
+    ];
+    el.innerHTML = tiles
+      .map(([v, k]) => '<div class="home-metric"><div class="v">' + v + '</div><div class="k">' + k + "</div></div>")
+      .join("");
+  }
+  setInterval(async () => {
+    try {
+      engineStatus = await invoke("engine_status");
+    } catch (e) {
+      /* 保留上次状态 */
+    }
+    try {
+      renderHomeEngineMetrics(await invoke("engine_metrics", { url: engineStatus.url }));
+    } catch (e) {
+      /* 引擎未启动时保留当前显示 */
+    }
+  }, 2000);
   await listen("engine-log", (e) => {
     const line = String(e.payload);
     const kw = $("log-filter").value.trim().toLowerCase();

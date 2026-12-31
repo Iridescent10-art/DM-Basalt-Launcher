@@ -20,6 +20,20 @@
         "decorations": false,
         "transparent": true,
         "resizable": true
+      },
+      {
+        "label": "popup",
+        "title": "Basalt-Ada 悬浮窗",
+        "url": "tray.html",
+        "width": 420,
+        "height": 780,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "visible": false
       }
     ],
     "security": {
