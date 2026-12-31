@@ -515,24 +515,26 @@
               </div>
             </div>
             <div class="caption">拉取所选分支最新 GitHub Release 的 Windows x64 包 → 流式下载 → 解压到部署根目录（默认 basalt-engines/）→ 自动用 junction 挂载现有 models/ 与配置 → 切换引擎目录（旧目录保留）</div>
-            <div class="inline-group mt-8">
-              <span class="caption nowrap">底座版本:</span>
+            <div class="form-row mt-8">
+              <span class="row-label">底座版本:</span>
               <select id="base-version" class="select select-mid" style="width:280px">
                 <option value="">最新版 (latest)</option>
               </select>
               <button id="btn-list-versions" class="btn btn-secondary btn-sm nowrap">获取版本列表</button>
               <span id="base-version-hint" class="caption"></span>
             </div>
-            <div class="inline-group mt-8">
-              <span class="caption nowrap">部署根目录:</span>
+            <div class="form-row mt-8">
+              <span class="row-label">部署根目录:</span>
               <input id="base-deploy-dir" type="text" class="input" placeholder="留空 = 当前底座同级 basalt-engines/（其下创建 版本 子目录）" />
               <button id="btn-browse-deploy-dir" class="btn btn-secondary btn-sm nowrap">浏览</button>
             </div>
-            <div class="inline-group mt-8">
-              <span class="caption nowrap">下载节点:</span>
+            <div class="form-row mt-8">
+              <span class="row-label">下载节点:</span>
               <select id="base-mirror-node" class="select select-mid" style="width:300px"></select>
-              <span class="caption">底座安装 / 原地更新使用的 GitHub 加速节点（与「引擎与设置」中的节点同步）</span>
+              <span id="base-mirror-latency" class="caption nowrap"></span>
+              <button id="btn-test-mirrors-base" class="btn btn-secondary btn-sm nowrap">测速</button>
             </div>
+            <div class="caption field-hint">底座安装 / 原地更新使用的 GitHub 加速节点（与「引擎与设置」中的节点同步；测速后节点旁显示延迟与速度）</div>
             <div id="base-progress-bar" class="indeterminate-bar hidden"></div>
             <div id="base-status-text" class="caption mt-8">就绪。点击「安装所选版本」会在新目录安装底座（多版本共存）；要原地更新已有底座，请在下方「已安装底座」列表点击对应行的「更新」。在顶部「底座版本」选择具体版本后再点「更新/回退」，可原地更新或回退到该版本。</div>
             <pre id="base-log" class="code-box" style="max-height:150px"></pre>

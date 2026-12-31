@@ -420,6 +420,27 @@ html[data-theme="light"] .badge-starting { color: #B45309; }
 .field > span { font-size: 12px; color: var(--text-secondary); }
 .inline-group { display: flex; align-items: center; gap: 8px; width: 100%; }
 .inline-group > .input, .inline-group > .select { min-width: 0; flex: 1; }
+/* 表单行：标签固定列 + 主控件弹性列 + 按钮/徽章自适应列，保证按钮永远完整显示 */
+.form-row {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr) auto minmax(0, auto);
+  align-items: center;
+  gap: 8px;
+  /* width:auto —— header-card 子元素带 18px 侧边距且卡片 overflow:hidden，
+     width:100% 不会扣除 margin 导致右侧被裁切 */
+  width: auto;
+  min-width: 0;
+}
+.form-row > .row-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.form-row > .input { min-width: 0; }
+.form-row > .btn, .form-row > button { white-space: nowrap; }
+.field-hint { margin-top: 4px; }
 
 .input, .select {
   width: 100%;

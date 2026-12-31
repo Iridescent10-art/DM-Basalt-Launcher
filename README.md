@@ -1,30 +1,37 @@
 # DM-Basalt-Launcher
 
-基于 **Rust + Tauri v2** 构建的本地大模型桌面启动器，面向 **Basalt** 引擎（官方 Basalt / Basalt-Ada / Basalt-Ampere），采用 Win11 Fluent Design / 原生 DWM 云母 (Mica) 视觉设计。
+基于 **Rust + Tauri v2** 构建的本地大模型桌面启动器，面向 **Basalt** 引擎（官方 Basalt / Basalt-Ada / Basalt-Ampere 三分支），采用 Win11 Fluent Design / 原生 DWM 云母 (Mica) 视觉设计。单文件 exe，开箱即用。
+
+## 界面截图
+
+| 启动台 | 模型下载 |
+|---|---|
+| ![启动台](docs/screenshots/home.png) | ![模型下载](docs/screenshots/download.png) |
+
+| 引擎与设置 | 接入 Agent |
+|---|---|
+| ![引擎与设置](docs/screenshots/settings.png) | ![接入 Agent](docs/screenshots/agent.png) |
 
 ## 特性
 
 - **一键部署底座**：按显卡架构自动匹配（或手动选择）官方 Basalt（RTX 50 系）/ Basalt-Ada（RTX 40 系）/ Basalt-Ampere（RTX 30 系）分支，拉取其 GitHub Release 的 Windows x64 包 → 流式下载 → 解压 → 自动用 junction 挂载现有 `models/`、`.venv`，复制 `basalt_config.json`，补齐旧底座 `bin` 中的 cuBLAS 13 运行时 DLL → 切换引擎目录并停止旧服务。
-- **自定义路径**：底座部署根目录、模型保存目录均可自定义（留空为默认）；配置自定义模型目录后，模型列表会合并显示底座 `models/` 与自定义目录中的模型。
-- **底座扫描与卸载**：扫描已安装的底座（当前 / 旧版本），支持卸载（服务停止时当前底座也可卸载，卸载后自动切换到其它底座）。卸载不会跟随 junction 删除链接目标；底座中的真实 `models/` 目录会迁移保留为同级 `basalt-models` 并登记为自定义模型目录。
-- **底座版本选择**：部署时可「获取版本列表」，从所选分支的 Release 中手动挑选底座版本（默认最新版），也可随时在已安装底座列表中「切换」到任意旧版本。
-- **原地更新底座**：设置页「原地更新底座到最新版」在当前底座目录直接替换引擎文件（保留配置 / 模型 / `.venv`，目录不变）；更新前自动停止服务，更新后自动重启服务。模型下载页的「安装所选版本（新目录）」则用于多版本共存的新装。
-- **系统托盘**：点最小化按钮或关闭按钮的最小化选项会收进系统托盘；左键点击托盘图标恢复窗口，右键菜单可「显示主窗口 / 退出并停止服务」。
-- **版本更新与镜像优选**：启动器可从 GitHub 检测 DM-Basalt-Launcher 最新 Release 并一键更新（自动下载、替换、重启）；支持启动时自动检查与自动弹出更新窗口。下载加速节点支持智能测速优选 / GH-Proxy / GHFast / GHProxy / GitHub 官方直连，可「立即测速优选」并用于底座包与启动器更新下载。
-- **模型下载**：Hugging Face 原生 `hf_xet` 分块并发下载（需安装 `uv`）；可配置下载镜像源（官方 huggingface.co / hf-mirror.com / 自定义）；可打开模型仓库页与底座发布页；页面会显示已安装模型及模型位置。
-- **模型独立卸载**：模型列表每行可单独卸载（二次确认），服务运行中不可卸载。
-- **智能硬件预设 & 自定义预设**：根据显存与内存推荐启动参数（默认 128K 上下文）；支持保存自定义预设与配置 JSON 导入 / 导出。
+- **下载节点延迟显示**：底座安装 / 更新使用的 GitHub 加速节点支持智能测速优选；下拉框直接显示各节点实测 **延迟与下载速度**（如 `GH-Proxy — 123ms · 4.2 MB/s`），选中节点旁同步显示当前节点延迟，启动时自动后台测速一次。
+- **底座多版本管理**：部署时可「获取版本列表」手动挑选底座版本；已安装底座列表支持扫描、原地更新到最新版、回退到任意旧版本、卸载（保留模型数据）。
+- **自定义路径**：底座部署根目录、模型保存目录均可自定义；配置自定义模型目录后，模型列表合并显示底座 `models/` 与自定义目录。
+- **系统托盘**：最小化/关闭收进托盘，左键恢复窗口，右键「显示主窗口 / 退出并停止服务」。
+- **启动器自更新**：从 GitHub 检测最新 Release 一键更新（下载、替换、重启），支持启动时自动检查与弹窗；下载走所选加速节点。
+- **模型下载**：Hugging Face 原生 `hf_xet` 分块并发下载（需 [uv](https://docs.astral.sh/uv/)）；镜像源可切换官方 huggingface.co / hf-mirror.com / 自定义；内置精选仓库；模型可单独卸载。
+- **智能硬件预设**：根据显存与内存推荐启动参数（默认 128K 上下文、视觉编码器按需动态加载 `--vision dynamic`）；支持保存自定义预设与配置 JSON 导入/导出。
 - **接入 Agent**：一键复制 Base URL / API Key / 各客户端配置模板，支持 OpenAI 兼容、OpenAI Responses、Anthropic 兼容协议，内置协议检测与模型测速。
-- **监控与日志**：nvidia-smi 显存 / 负载 / 温度、内存与磁盘监控、实时终端日志、清空 KV 缓存、回收内存。
+- **监控与日志**：nvidia-smi 显存/负载/温度、内存与磁盘监控、实时终端日志、清空 KV 缓存、回收内存。
 
 ## 使用方法
 
-1. 下载 Release 的 `DM-Basalt-Launcher.exe`（或 zip 解压）即可——**单文件即可运行**，无需额外的 `WebView2Loader.dll`。
-2. 双击运行 `DM-Basalt-Launcher.exe`。
-3. 首次启动会自动探测 Basalt 引擎目录，也可在「引擎与设置」中手动浏览选择，或在「模型下载」页点击「一键部署底座」自动安装。
-4. 模型下载需安装 [uv](https://docs.astral.sh/uv/)；需要代理时可在设置中选择系统代理 / 自定义代理。
+1. 下载 Release 的 `DM-Basalt-Launcher.exe`（或 zip 解压）——**单文件即可运行**。
+2. 双击运行；首次启动自动探测 Basalt 引擎目录，也可在「引擎与设置」手动选择，或在「模型下载」页一键部署底座。
+3. 模型下载需安装 [uv](https://docs.astral.sh/uv/)；代理可在设置中选择系统代理 / 自定义代理 / GitHub 加速节点。
 
-> 说明：程序使用 GNU/gnullvm 工具链构建，`webview2-com-sys` 已 vendor 到 `src-tauri/vendor/`，WebView2Loader.dll 内嵌在 exe 中、首次运行时释放到 `%TEMP%\DM-Basalt-Launcher\` 动态加载，因此发布物是真正的单文件 exe。系统仍需安装 Microsoft Edge WebView2 Runtime（Win11 自带）。
+> 说明：程序使用 GNU/gnullvm 工具链构建，`webview2-com-sys` 已 vendor 到 `src-tauri/vendor/`，WebView2Loader.dll 内嵌在 exe 中、首次运行释放到 `%TEMP%` 动态加载，发布物是真正的单文件 exe。系统需安装 Microsoft Edge WebView2 Runtime（Win11 自带）。
 
 ## 从源码构建
 
@@ -32,7 +39,7 @@
 cd src-tauri
 cargo build --release
 cd ..
-.\build_release.ps1   # 生成 dist/DM-Basalt-Launcher-v2.1.3-win-x64.zip
+powershell -ExecutionPolicy Bypass -File .\build_release.ps1   # 生成 dist/DM-Basalt-Launcher-v2.1.4-win-x64.zip
 ```
 
 ## 系统要求
@@ -40,3 +47,19 @@ cd ..
 - Windows 10 1903+ / Windows 11 x64
 - Microsoft Edge WebView2 Runtime（Win11 默认自带）
 - NVIDIA 显卡与对应驱动
+
+## 致谢 · 本项目使用到的第三方项目
+
+| 项目 | 用途 |
+|---|---|
+| [jesdga95/basalt](https://github.com/jesdga95/basalt) | Basalt 引擎官方分支（RTX 50 系），底座 Release 来源 |
+| [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) | Basalt-Ada 引擎分支（RTX 40 系），底座 Release 来源 |
+| [dunkman/Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere) | Basalt-Ampere 引擎分支（RTX 30 系），底座 Release 来源 |
+| [Tauri](https://github.com/tauri-apps/tauri) (v2) | 桌面应用框架（Rust + WebView2） |
+| [Microsoft Edge WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) | 应用窗口渲染运行时 |
+| [hf_xet / huggingface_hub](https://github.com/huggingface/hf_xet) | Hugging Face Xet 分块并发下载 |
+| [uv](https://github.com/astral-sh/uv) (Astral) | 模型下载所需的 Python 包运行器 |
+| [gh-proxy.com](https://gh-proxy.com/) / [ghfast.top](https://ghfast.top/) / [ghproxy.net](https://ghproxy.net/) | GitHub Release 下载加速镜像节点（可选测速优选） |
+| [hf-mirror.com](https://hf-mirror.com/) | Hugging Face 国内镜像源（可选） |
+
+模型仓库（内置精选）：[svpak](https://huggingface.co/svpak)、[florian862-art](https://huggingface.co/florian862-art) 发布的 Qwen4-35B-A3B / Muse Glimmer STQ Basalt 量化模型。

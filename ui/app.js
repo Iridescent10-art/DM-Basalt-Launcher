@@ -22,6 +22,7 @@ let baseUpdatingPath = null; // 正在原地更新的底座路径
 let modelUninstallArmed = null; // 模型卸载二次确认：已点过一次的模型 full_path
 let launcherUpdate = null; // 启动器最新版本信息
 let mirrorNodes = []; // GitHub 下载节点列表
+let mirrorLatency = {}; // id -> MirrorTestResult（测速后的延迟/速度）
 
 // Agent Hub state
 let activeProto = "openai"; // openai | responses | anthropic
@@ -116,6 +117,7 @@ async function refreshAfterDeploy() {
   renderAgentHub();
   await scanEngineBases();
   await loadMirrorNodes();
+  autoTestMirrors(); // 后台静默测速一次，让下载节点显示延迟
 }
 
 // ===== 已安装底座扫描 / 卸载 =====
@@ -760,7 +762,7 @@ function populateConfigForm(cfg) {
   $("cfg-max-running").value = cfg.max_running || 1;
   $("cfg-ple-io").value = cfg.ple_io || "direct";
   $("cfg-drafter").value = cfg.drafter || "";
-  $("cfg-vision").value = cfg.vision === "on" ? "dynamic" : (cfg.vision || "off");
+  $("cfg-vision").value = cfg.vision === "on" ? "dynamic" : (cfg.vision || "dynamic");
   $("cfg-effort").value = cfg.reasoning_effort || "";
   $("cfg-vram-res").value = cfg.vram_reserve_mib ?? 350;
   $("cfg-ram-res").value = cfg.ram_reserve_mib ?? 2048;
@@ -948,27 +950,94 @@ function populateSettings(s, sysProxy) {
   updateBranchBadge();
 }
 
+function mirrorOptionLabel(node) {
+  const t = mirrorLatency[node.id];
+  if (!t) return node.label;
+  return t.ok ? `${node.label} — ${t.latency_ms}ms · ${Math.round(t.speed_kbps)} KB/s` : `${node.label} — 不可用`;
+}
+
+function updateMirrorLatencyHint() {
+  const el = $("base-mirror-latency");
+  if (!el) return;
+  const t = mirrorLatency[$("base-mirror-node")?.value];
+  el.textContent = !t ? "" : t.ok ? `延迟 ${t.latency_ms}ms · ${Math.round(t.speed_kbps)} KB/s` : "节点不可用";
+}
+
+function refreshMirrorSelects() {
+  const opts = mirrorNodes
+    .map((n) => `<option value="${n.id}" title="${n.desc || ""}">${mirrorOptionLabel(n)}</option>`)
+    .join("");
+  for (const id of ["set-gh-mirror", "base-mirror-node"]) {
+    const sel = $(id);
+    if (!sel) continue;
+    const cur = sel.value;
+    sel.innerHTML = opts;
+    if (cur && Array.from(sel.options).some((o) => o.value === cur)) sel.value = cur;
+    else setMirrorSelectValue(appSettings?.gh_mirror_node || "auto");
+  }
+  updateMirrorLatencyHint();
+}
+
 function setMirrorSelectValue(v) {
   for (const id of ["set-gh-mirror", "base-mirror-node"]) {
     const sel = $(id);
     if (!sel) continue;
     sel.value = Array.from(sel.options).some((o) => o.value === v) ? v : "auto";
   }
+  updateMirrorLatencyHint();
 }
 
 async function loadMirrorNodes() {
   try {
     mirrorNodes = await invoke("list_gh_mirrors");
-    const opts = mirrorNodes
-      .map((n) => `<option value="${n.id}" title="${n.desc || ""}">${n.label}</option>`)
-      .join("");
-    for (const id of ["set-gh-mirror", "base-mirror-node"]) {
-      const sel = $(id);
-      if (sel) sel.innerHTML = opts;
-    }
-    setMirrorSelectValue(appSettings?.gh_mirror_node || "auto");
+    refreshMirrorSelects();
   } catch (e) {
     /* 镜像节点列表获取失败时保持默认选项 */
+  }
+}
+
+async function autoTestMirrors() {
+  if (!mirrorNodes.length) return;
+  try {
+    const res = await invoke("test_gh_mirrors");
+    for (const r of res) mirrorLatency[r.id] = r;
+    refreshMirrorSelects();
+  } catch (e) {
+    /* 后台测速失败时静默忽略，节点保持无延迟显示 */
+  }
+}
+
+async function runMirrorSpeedTest(btn) {
+  if (btn) btn.disabled = true;
+  const textEl = $("mirror-test-text");
+  if (textEl) textEl.textContent = "正在并发测速全部节点...";
+  try {
+    const res = await invoke("test_gh_mirrors");
+    for (const r of res) mirrorLatency[r.id] = r;
+    if (textEl) {
+      textEl.textContent = res
+        .map((r) =>
+          r.ok
+            ? `${r.label}: ${r.latency_ms}ms · ${Math.round(r.speed_kbps)} KB/s`
+            : `${r.label}: 不可用（${r.error}）`
+        )
+        .join("  |  ");
+    }
+    refreshMirrorSelects();
+    const ok = res.filter((r) => r.ok);
+    if (ok.length) {
+      const best = ok.reduce((a, b) => (b.speed_kbps > a.speed_kbps ? b : a));
+      $("set-gh-mirror").value = best.id;
+      await saveSettingsNow();
+      showToast("测速完成", `已选用最快节点: ${best.label} (${Math.round(best.speed_kbps)} KB/s · ${best.latency_ms}ms)`, "success", 4000);
+    } else {
+      showToast("测速失败", "所有镜像节点均不可用", "error", 4000);
+    }
+  } catch (e) {
+    if (textEl) textEl.textContent = String(e);
+    showToast("镜像测速失败", String(e), "error", 4000);
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -1507,6 +1576,7 @@ async function bootstrap() {
     await saveSettingsNow();
     const sel = $("base-mirror-node");
     showToast("下载节点已切换", sel.selectedOptions[0]?.textContent || sel.value, "info", 2500);
+    updateMirrorLatencyHint();
   });
   $("set-auto-check-update").addEventListener("change", saveSettingsNow);
   $("set-auto-popup-update").addEventListener("change", saveSettingsNow);
@@ -1522,35 +1592,8 @@ async function bootstrap() {
   $("update-modal-open").addEventListener("click", () => {
     if (launcherUpdate?.html_url) invoke("open_external", { target: launcherUpdate.html_url });
   });
-  $("btn-test-mirrors").addEventListener("click", async () => {
-    const btn = $("btn-test-mirrors");
-    btn.disabled = true;
-    $("mirror-test-text").textContent = "正在并发测速全部节点...";
-    try {
-      const res = await invoke("test_gh_mirrors");
-      $("mirror-test-text").textContent = res
-        .map((r) =>
-          r.ok
-            ? `${r.label}: ${r.latency_ms}ms · ${Math.round(r.speed_kbps)} KB/s`
-            : `${r.label}: 不可用（${r.error}）`
-        )
-        .join("  |  ");
-      const ok = res.filter((r) => r.ok);
-      if (ok.length) {
-        const best = ok.reduce((a, b) => (b.speed_kbps > a.speed_kbps ? b : a));
-        $("set-gh-mirror").value = best.id;
-        await saveSettingsNow();
-        showToast("测速完成", `已选用最快节点: ${best.label} (${Math.round(best.speed_kbps)} KB/s)`, "success", 4000);
-      } else {
-        showToast("测速失败", "所有镜像节点均不可用", "error", 4000);
-      }
-    } catch (e) {
-      $("mirror-test-text").textContent = String(e);
-      showToast("镜像测速失败", String(e), "error", 4000);
-    } finally {
-      btn.disabled = false;
-    }
-  });
+  $("btn-test-mirrors").addEventListener("click", () => runMirrorSpeedTest($("btn-test-mirrors")));
+  $("btn-test-mirrors-base").addEventListener("click", () => runMirrorSpeedTest($("btn-test-mirrors-base")));
   document.querySelectorAll(".swatch").forEach((sw) => {
     sw.addEventListener("click", () => {
       appSettings.accent_color = sw.dataset.color;
