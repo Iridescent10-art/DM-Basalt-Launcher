@@ -622,6 +622,39 @@ html[data-theme="light"] .health-bad { color: #B91C1C; }
   100% { left: 100%; }
 }
 
+/* 下载进度条：总体（确定型）+ 表格行内迷你条 */
+.dl-bar {
+  height: 6px;
+  border-radius: 99px;
+  background: var(--hover-subtle);
+  overflow: hidden;
+  margin-top: 8px;
+}
+.dl-bar-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  border-radius: 99px;
+  transition: width 0.4s ease;
+}
+.row-prog {
+  min-width: 120px;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--hover-subtle);
+  overflow: hidden;
+}
+.row-prog-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  border-radius: 99px;
+  transition: width 0.4s ease;
+}
+.row-prog-fill.done { background: #22c55e; }
+.dl-del-btn { white-space: nowrap; }
+.dl-status-txt { white-space: nowrap; }
+
 /* Fluent InfoBar Toasts */
 .toast-container {
   position: fixed;

@@ -340,6 +340,7 @@ async fn start_model_download(
     state: State<'_, AppState>,
     repo_id: String,
     filenames: Vec<String>,
+    sizes: Vec<u64>,
 ) -> Result<(), String> {
     let settings = state.settings.lock().await.clone();
     let mdir = effective_models_dir(&settings.basalt_dir, &settings.models_dir);
@@ -348,6 +349,7 @@ async fn start_model_download(
         state.downloader.clone(),
         repo_id,
         filenames,
+        sizes,
         mdir.to_string_lossy().to_string(),
         settings.effective_proxy(),
         settings.hf_xet_concurrency,
@@ -361,6 +363,62 @@ async fn start_model_download(
 async fn cancel_model_download(state: State<'_, AppState>) -> Result<(), String> {
     state.downloader.cancel().await;
     Ok(())
+}
+
+/// 删除某个 .basalt 的残留断点数据；先停掉可能占用句柄的下载进程
+/// （当前任务 pid + 启动时落盘的 pid，覆盖跨重启的孤儿进程），删除失败会报错而非静默。
+#[tauri::command]
+async fn delete_partial_download(
+    state: State<'_, AppState>,
+    filename: String,
+) -> Result<u64, String> {
+    let settings = state.settings.lock().await.clone();
+    let mdir = effective_models_dir(&settings.basalt_dir, &settings.models_dir);
+    let mut pids: Vec<u32> = Vec::new();
+    if let Some(p) = { *state.downloader.active_pid.lock().await } {
+        pids.push(p);
+    }
+    if let Some(p) = downloader::read_dl_pid(&mdir) {
+        if !pids.contains(&p) {
+            pids.push(p);
+        }
+    }
+    for p in &pids {
+        downloader::taskkill_download_proc(*p);
+    }
+    if !pids.is_empty() {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+    let mdir2 = mdir.clone();
+    let fname = filename.clone();
+    let (mut freed, mut failed) = tokio::task::spawn_blocking(move || {
+        downloader::delete_partial_file(&mdir2, &fname)
+    })
+    .await
+    .map_err(|e| format!("删除断点任务失败: {}", e))??;
+    if failed.iter().any(|n| n.ends_with(".incomplete")) {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mdir3 = mdir;
+        let fname2 = filename;
+        let (f2, failed2) = tokio::task::spawn_blocking(move || {
+            downloader::delete_partial_file(&mdir3, &fname2)
+        })
+        .await
+        .map_err(|e| format!("删除断点任务失败: {}", e))??;
+        freed += f2;
+        failed = failed2;
+    }
+    let blocked = failed
+        .iter()
+        .filter(|n| n.ends_with(".incomplete"))
+        .count();
+    if blocked > 0 {
+        return Err(format!(
+            "断点文件仍被下载进程占用，删除失败（{} 个 incomplete）",
+            blocked
+        ));
+    }
+    Ok(freed)
 }
 
 #[tauri::command]
@@ -877,6 +935,7 @@ fn main() {
             list_hf_files,
             start_model_download,
             cancel_model_download,
+            delete_partial_download,
             check_update,
             list_gh_mirrors,
             test_gh_mirrors,

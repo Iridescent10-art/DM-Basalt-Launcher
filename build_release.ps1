@@ -2,8 +2,8 @@
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $distRoot = Join-Path $root "dist"
-$stageDir = Join-Path $distRoot "DM-Basalt-Launcher-v2.1.8-win-x64"
-$zipPath = Join-Path $distRoot "DM-Basalt-Launcher-v2.1.8-win-x64.zip"
+$stageDir = Join-Path $distRoot "DM-Basalt-Launcher-v2.1.9-win-x64"
+$zipPath = Join-Path $distRoot "DM-Basalt-Launcher-v2.1.9-win-x64.zip"
 
 $relDir = Join-Path $root "src-tauri\target\release"
 $exeSrc = Join-Path $relDir "basalt-ada-launcher.exe"

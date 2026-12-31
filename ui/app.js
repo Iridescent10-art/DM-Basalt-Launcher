@@ -14,6 +14,8 @@ let lastPresetTierKey = "";
 let engineStatus = { state: "stopped", pid: null, url: "http://127.0.0.1:8081", uptime_secs: 0 };
 let latestReleaseUrl = "https://github.com/jesdga95/basalt/releases";
 let dlActive = false;
+const dlRowInfo = new Map(); // filename -> { fill, status } 行内进度条/状态单元格
+const dlSizes = new Map(); // filename -> 远端体积 bytes
 let logLines = [];
 let engineBases = [];
 let uninstallArmed = null; // 卸载二次确认：已点过一次的底座路径
@@ -1543,23 +1545,51 @@ async function bootstrap() {
   $("dl-preset-repo").addEventListener("change", (e) => {
     $("dl-repo-input").value = e.target.value;
   });
-  $("btn-fetch-repo").addEventListener("click", async () => {
+  async function loadDlFiles() {
     const repo = $("dl-repo-input").value.trim();
-    $("btn-fetch-repo").disabled = true;
-    $("dl-progress-bar").classList.remove("hidden");
-    $("dl-status-text").textContent = `正在查询 ${repo} ...`;
-    try {
-      const files = await invoke("list_hf_files", { repoId: repo });
+    const files = await invoke("list_hf_files", { repoId: repo });
       const tbody = $("dl-table").querySelector("tbody");
       tbody.innerHTML = "";
+      dlRowInfo.clear();
+      dlSizes.clear();
       for (const f of files) {
         const tr = document.createElement("tr");
+        const partialGiB = (f.partial_bytes || 0) / (1024 * 1024 * 1024);
         tr.innerHTML = `
           <td><input type="checkbox" class="dl-chk" data-fn="${f.filename}" /></td>
           <td>${f.filename}</td>
           <td>${f.size_gib.toFixed(2)} GiB</td>
-          <td>${f.exists_local ? "✅ 已存在本地" : "未下载"}</td>
+          <td><div class="row-prog"><div class="row-prog-fill"></div></div></td>
+          <td><span class="dl-status-txt">${f.exists_local ? "✅ 已存在本地" : "未下载"}</span></td>
+          <td>${!f.exists_local && partialGiB > 0.01 ? `<button class="btn btn-secondary btn-sm dl-del-btn">删除断点 ${partialGiB.toFixed(2)} GiB</button>` : ""}</td>
         `;
+        dlSizes.set(f.filename, f.size_bytes || 0);
+        const delBtn = tr.querySelector(".dl-del-btn");
+        dlRowInfo.set(f.filename, {
+          fill: tr.querySelector(".row-prog-fill"),
+          status: tr.querySelector(".dl-status-txt"),
+          del: delBtn,
+        });
+        if (delBtn) {
+          delBtn.addEventListener("click", async (ev) => {
+            ev.stopPropagation();
+            delBtn.disabled = true;
+            try {
+              const freed = await invoke("delete_partial_download", { filename: f.filename });
+              delBtn.remove();
+              const info = dlRowInfo.get(f.filename);
+              if (info) {
+                info.fill.style.width = "0%";
+                info.fill.classList.remove("done");
+                info.status.textContent = "未下载";
+              }
+              showToast("断点已删除", `释放 ${(freed / (1024 * 1024 * 1024)).toFixed(2)} GiB 磁盘空间`, "success");
+            } catch (e) {
+              showToast("删除断点失败", String(e), "error");
+              delBtn.disabled = false;
+            }
+          });
+        }
         tr.addEventListener("click", (ev) => {
           if (ev.target.tagName !== "INPUT") {
             const c = tr.querySelector("input");
@@ -1568,7 +1598,17 @@ async function bootstrap() {
         });
         tbody.appendChild(tr);
       }
-      $("btn-start-dl").disabled = files.length === 0 || dlActive;
+    $("btn-start-dl").disabled = files.length === 0 || dlActive;
+    return files;
+  }
+
+  $("btn-fetch-repo").addEventListener("click", async () => {
+    const repo = $("dl-repo-input").value.trim();
+    $("btn-fetch-repo").disabled = true;
+    $("dl-progress-bar").classList.remove("hidden");
+    $("dl-status-text").textContent = `正在查询 ${repo} ...`;
+    try {
+      const files = await loadDlFiles();
       $("dl-status-text").textContent = `找到 ${files.length} 个 .basalt 模型文件（支持勾选多个并发拉取）`;
     } catch (e) {
       $("dl-status-text").textContent = String(e);
@@ -1585,10 +1625,16 @@ async function bootstrap() {
     $("btn-start-dl").disabled = true;
     $("btn-cancel-dl").disabled = false;
     $("dl-progress-bar").classList.remove("hidden");
+    $("dl-progress-det").classList.add("hidden");
+    for (const info of dlRowInfo.values()) {
+      info.fill.style.width = "0%";
+      info.fill.classList.remove("done");
+    }
     try {
       await invoke("start_model_download", {
         repoId: $("dl-repo-input").value.trim(),
         filenames: chosen,
+        sizes: chosen.map((n) => dlSizes.get(n) || 0),
       });
     } catch (e) {
       dlActive = false;
@@ -1796,14 +1842,58 @@ async function bootstrap() {
     el.scrollTop = el.scrollHeight;
   });
   await listen("dl-progress", (e) => {
-    $("dl-status-text").textContent = e.payload.text;
+    const p = e.payload || {};
+    $("dl-status-text").textContent = p.text;
+    const files = Array.isArray(p.files) ? p.files : [];
+    if (files.length || (p.percent || 0) > 0) {
+      $("dl-progress-bar").classList.add("hidden");
+      $("dl-progress-det").classList.remove("hidden");
+      $("dl-progress-fill").style.width =
+        Math.min(100, Math.max(0, p.percent || 0)).toFixed(1) + "%";
+    }
+    for (const f of files) {
+      const info = dlRowInfo.get(f.filename);
+      if (!info) continue;
+      const pct = Math.min(100, Math.max(0, f.percent || 0));
+      info.fill.style.width = pct.toFixed(1) + "%";
+      info.fill.classList.toggle("done", f.state === "exists" || pct >= 99.9);
+      info.status.textContent =
+        f.state === "exists"
+          ? "✅ 已存在本地"
+          : f.state === "downloading"
+            ? `下载中 ${pct.toFixed(0)}%`
+            : "排队中";
+      // 文件完成后隐藏残留的「删除断点」按钮
+      if (f.state === "exists" && info.del) {
+        info.del.remove();
+        info.del = null;
+      }
+    }
   });
   await listen("dl-finished", async (e) => {
     dlActive = false;
     $("btn-start-dl").disabled = false;
     $("btn-cancel-dl").disabled = true;
     $("dl-progress-bar").classList.add("hidden");
+    $("dl-progress-det").classList.add("hidden");
+    if (e.payload.ok) {
+      for (const info of dlRowInfo.values()) {
+        info.fill.style.width = "100%";
+        info.fill.classList.add("done");
+        info.status.textContent = "✅ 已存在本地";
+        if (info.del) {
+          info.del.remove();
+          info.del = null;
+        }
+      }
+    }
     $("dl-status-text").textContent = e.payload.message;
+    // 无论取消还是完成，重新拉取列表：更新断点占用、显示/隐藏「删除断点」按钮、重置行状态
+    try {
+      await loadDlFiles();
+    } catch (e) {
+      /* 刷新失败不影响主流程 */
+    }
     showToast(e.payload.ok ? "下载完成" : "下载结束", e.payload.message, e.payload.ok ? "success" : "warn", 4000);
     if (e.payload.ok) {
       localModels = await invoke("refresh_models");
