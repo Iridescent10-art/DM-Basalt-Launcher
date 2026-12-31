@@ -1,6 +1,6 @@
 [package]
 name = "basalt-ada-launcher"
-version = "2.1.5"
+version = "2.1.6"
 description = "Basalt-Ada Fluent Launcher for NVIDIA RTX 40-series (Ada Lovelace)"
 authors = ["Local AI User"]
 edition = "2021"
