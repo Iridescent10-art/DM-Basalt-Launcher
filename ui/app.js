@@ -130,6 +130,19 @@ function branchIdForBase(branch) {
   return "official";
 }
 
+// 顶部「分支 + 底座版本」选择器指定的目标版本；分支不匹配时返回空串（= 该底座分支最新版）
+function selectedBaseTargetTag(branchId) {
+  const sel = $("base-branch");
+  if (!sel) return "";
+  let selBranch = sel.value || "auto";
+  if (selBranch === "auto") {
+    const arch = lastHwSnap?.gpu_arch || "other";
+    selBranch = arch === "blackwell" ? "official" : arch === "ampere" ? "ampere" : "ada";
+  }
+  if (selBranch !== branchId) return "";
+  return $("base-version")?.value || "";
+}
+
 function renderBasesTable() {
   const tbody = document.querySelector("#bases-table tbody");
   if (!tbody) return;
@@ -140,7 +153,7 @@ function renderBasesTable() {
     return;
   }
   empty.textContent =
-    "共有 " + engineBases.length + " 个底座；「更新」会在原目录原地替换引擎文件（保留模型 / 配置 / 虚拟环境）；卸载底座会删除引擎文件，但会保留模型数据（真实 models 目录会迁移到同级 basalt-models 并设为自定义模型目录；被其它底座 junction 引用的目录原位保留），模型可在模型列表中单独卸载；服务运行中需先停止服务，当前底座卸载后自动切换到其它已安装底座。";
+    "共有 " + engineBases.length + " 个底座；「更新」会在原目录原地替换引擎文件（保留模型 / 配置 / 虚拟环境）。在顶部「底座版本」选择具体版本后点「更新/回退」，可原地切换或回退到该版本。卸载底座会删除引擎文件，但会保留模型数据（真实 models 目录会迁移到同级 basalt-models 并设为自定义模型目录；被其它底座 junction 引用的目录原位保留），模型可在模型列表中单独卸载；服务运行中需先停止服务，当前底座卸载后自动切换到其它已安装底座。";
   for (const b of engineBases) {
     const tr = document.createElement("tr");
     const status = b.is_current
@@ -154,10 +167,13 @@ function renderBasesTable() {
     const busy = !!baseUpdatingPath;
     const safePath = b.path.replace(/"/g, "&quot;");
     const branchId = branchIdForBase(b.branch);
+    const selectedTag = selectedBaseTargetTag(branchId);
+    const updateLabel = updating ? "更新中..." : armedUpdate ? "再次点击确认更新" : selectedTag ? "更新/回退" : "更新";
+    const updateTitle = selectedTag ? `原地更新/回退到 ${selectedTag}` : "原地更新到该分支最新版";
     const switchBtn = b.is_current
       ? ""
       : `<button class="btn btn-primary btn-sm btn-switch-base" data-path="${safePath}" ${busy ? "disabled" : ""}>切换</button>`;
-    const updateBtn = `<button class="btn ${armedUpdate ? "btn-primary" : "btn-secondary"} btn-sm btn-update-base" data-path="${safePath}" data-branch="${branchId}" ${busy ? "disabled" : ""}>${updating ? "更新中..." : armedUpdate ? "再次点击确认更新" : "更新"}</button>`;
+    const updateBtn = `<button class="btn ${armedUpdate ? "btn-primary" : "btn-secondary"} btn-sm btn-update-base" data-path="${safePath}" data-branch="${branchId}" title="${updateTitle}" ${busy ? "disabled" : ""}>${updateLabel}</button>`;
     const action = `<div class="row-actions">${updateBtn}${switchBtn}<button class="btn ${armed ? "btn-primary" : "btn-secondary"} btn-sm btn-uninstall-base" data-path="${safePath}" ${busy ? "disabled" : ""}>${armed ? "再次点击确认" : b.shared_data ? "卸载(保留数据)" : "卸载"}</button></div>`;
     tr.innerHTML = `
       <td>${b.version}</td>
@@ -209,7 +225,8 @@ function renderBasesTable() {
         return;
       }
       updateArmed = null;
-      await updateEngineBase(path, btn.dataset.branch || "");
+      const branch = btn.dataset.branch || "";
+      await updateEngineBase(path, branch, selectedBaseTargetTag(branch));
     });
   });
   tbody.querySelectorAll(".btn-switch-base").forEach((btn) => {
@@ -251,8 +268,8 @@ async function scanEngineBases() {
   }
 }
 
-// 原地更新指定已安装底座（保留目录 / 配置 / 模型 / venv）
-async function updateEngineBase(path, branch) {
+// 原地更新指定已安装底座到最新版 / 所选版本（含回退），保留目录 / 配置 / 模型 / venv
+async function updateEngineBase(path, branch, tag = "") {
   if (baseUpdatingPath) return;
   baseUpdatingPath = path;
   updateArmed = null;
@@ -261,9 +278,9 @@ async function updateEngineBase(path, branch) {
   $("base-progress-bar").classList.remove("hidden");
   $("base-log").textContent = "";
   $("btn-cancel-base").disabled = false;
-  $("base-status-text").textContent = `正在检查 ${getBranchLabel(branch)} 最新版本...`;
+  $("base-status-text").textContent = `正在检查 ${getBranchLabel(branch)} ${tag ? "版本 " + tag : "最新版本"}...`;
   try {
-    const rep = await invoke("update_engine_base", { path, branch, tag: "" });
+    const rep = await invoke("update_engine_base", { path, branch, tag });
     $("base-status-text").textContent = rep.message;
     showToast("底座更新完成", rep.message, "success", 6000);
     try {
@@ -932,18 +949,23 @@ function populateSettings(s, sysProxy) {
 }
 
 function setMirrorSelectValue(v) {
-  const sel = $("set-gh-mirror");
-  if (!sel) return;
-  sel.value = Array.from(sel.options).some((o) => o.value === v) ? v : "auto";
+  for (const id of ["set-gh-mirror", "base-mirror-node"]) {
+    const sel = $(id);
+    if (!sel) continue;
+    sel.value = Array.from(sel.options).some((o) => o.value === v) ? v : "auto";
+  }
 }
 
 async function loadMirrorNodes() {
   try {
     mirrorNodes = await invoke("list_gh_mirrors");
-    const sel = $("set-gh-mirror");
-    sel.innerHTML = mirrorNodes
+    const opts = mirrorNodes
       .map((n) => `<option value="${n.id}" title="${n.desc || ""}">${n.label}</option>`)
       .join("");
+    for (const id of ["set-gh-mirror", "base-mirror-node"]) {
+      const sel = $(id);
+      if (sel) sel.innerHTML = opts;
+    }
     setMirrorSelectValue(appSettings?.gh_mirror_node || "auto");
   } catch (e) {
     /* 镜像节点列表获取失败时保持默认选项 */
@@ -1072,6 +1094,7 @@ async function saveSettingsNow() {
     launcher_auto_popup: $("set-auto-popup-update").checked,
   };
   $("set-custom-proxy").disabled = appSettings.proxy_mode !== "custom";
+  setMirrorSelectValue(appSettings.gh_mirror_node || "auto");
   applyTheme(appSettings.theme_mode, appSettings.accent_color, appSettings.mica_enabled);
   updateBranchBadge();
   try {
@@ -1479,6 +1502,12 @@ async function bootstrap() {
   $("set-xet-conc").addEventListener("change", saveSettingsNow);
   $("set-xet-cache").addEventListener("change", saveSettingsNow);
   $("set-gh-mirror").addEventListener("change", saveSettingsNow);
+  $("base-mirror-node").addEventListener("change", async () => {
+    $("set-gh-mirror").value = $("base-mirror-node").value;
+    await saveSettingsNow();
+    const sel = $("base-mirror-node");
+    showToast("下载节点已切换", sel.selectedOptions[0]?.textContent || sel.value, "info", 2500);
+  });
   $("set-auto-check-update").addEventListener("change", saveSettingsNow);
   $("set-auto-popup-update").addEventListener("change", saveSettingsNow);
 
@@ -1707,7 +1736,9 @@ async function bootstrap() {
   $("base-branch").addEventListener("change", () => {
     $("base-version").innerHTML = '<option value="">最新版 (latest)</option>';
     $("base-version-hint").textContent = "";
+    renderBasesTable();
   });
+  $("base-version").addEventListener("change", renderBasesTable);
   $("btn-deploy-base").addEventListener("click", async () => {
     const branch = resolveBaseBranch();
     const customRoot = $("base-deploy-dir").value.trim();

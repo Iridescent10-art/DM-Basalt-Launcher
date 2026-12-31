@@ -528,8 +528,13 @@
               <input id="base-deploy-dir" type="text" class="input" placeholder="留空 = 当前底座同级 basalt-engines/（其下创建 版本 子目录）" />
               <button id="btn-browse-deploy-dir" class="btn btn-secondary btn-sm nowrap">浏览</button>
             </div>
+            <div class="inline-group mt-8">
+              <span class="caption nowrap">下载节点:</span>
+              <select id="base-mirror-node" class="select select-mid" style="width:300px"></select>
+              <span class="caption">底座安装 / 原地更新使用的 GitHub 加速节点（与「引擎与设置」中的节点同步）</span>
+            </div>
             <div id="base-progress-bar" class="indeterminate-bar hidden"></div>
-            <div id="base-status-text" class="caption mt-8">就绪。点击「安装所选版本」会在新目录安装底座（多版本共存）；要原地更新已有底座，请在下方「已安装底座」列表点击对应行的「更新」。</div>
+            <div id="base-status-text" class="caption mt-8">就绪。点击「安装所选版本」会在新目录安装底座（多版本共存）；要原地更新已有底座，请在下方「已安装底座」列表点击对应行的「更新」。在顶部「底座版本」选择具体版本后再点「更新/回退」，可原地更新或回退到该版本。</div>
             <pre id="base-log" class="code-box" style="max-height:150px"></pre>
           </div>
 
