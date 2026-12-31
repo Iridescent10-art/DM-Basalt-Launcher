@@ -403,15 +403,19 @@ async fn install_launcher_update(
         (g.effective_proxy(), g.gh_mirror_node.clone())
     };
     let current = app.package_info().version.to_string();
-    let msg = selfupdate::install_launcher_update(&proxy, &node, &current).await?;
-    UPDATING.store(true, Ordering::Relaxed);
-    // Let the command response reach the UI, then exit so the helper script can replace the exe.
-    let app2 = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        app2.exit(0);
-    });
-    Ok(msg)
+    let outcome = selfupdate::install_launcher_update(&proxy, &node, &current).await?;
+    // Only exit (so the helper script can swap the exe) when a restart was really scheduled;
+    // a "no update available" result must keep the app running.
+    if outcome.restart_scheduled {
+        UPDATING.store(true, Ordering::Relaxed);
+        // Let the command response reach the UI, then exit so the helper script can replace the exe.
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            app2.exit(0);
+        });
+    }
+    Ok(outcome.message)
 }
 
 #[tauri::command]

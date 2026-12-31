@@ -654,6 +654,37 @@ function renderHome() {
   }
 }
 
+function modelBasename(p) {
+  return (p || "").split(/[\\/]/).pop() || "";
+}
+
+// 上栏「当前使用」胶囊：始终显示配置中实际生效的模型。
+function updateCurrentModelDisplay() {
+  const el = $("cfg-current-model");
+  if (!el) return;
+  const name = modelBasename(serveCfg?.model);
+  el.textContent = "";
+  el.append("当前使用 ");
+  const span = document.createElement("span");
+  span.className = "cm-name";
+  span.textContent = name || "—（未配置模型）";
+  el.append(span);
+}
+
+// 当列表中选中的模型与已保存（生效）的模型不一致时，提示需要保存才会真正切换。
+function updateModelSwitchHint() {
+  const hint = $("cfg-model-switch-hint");
+  if (!hint) return;
+  const active = modelBasename(serveCfg?.model);
+  const selected = modelBasename($("cfg-model")?.value);
+  if (active && selected && selected !== active) {
+    hint.textContent = `列表中选中的「${selected}」尚未生效——点击行只会修改表单，需点击右上角「保存配置」或「保存并重启」才会真正切换模型。`;
+    hint.classList.remove("hidden");
+  } else {
+    hint.classList.add("hidden");
+  }
+}
+
 function renderModelsTable() {
   $("cfg-model-count").textContent = `共 ${localModels.length} 个模型`;
   const tbody = $("models-table").querySelector("tbody");
@@ -666,7 +697,7 @@ function renderModelsTable() {
     const inUse = m.filename.toLowerCase() === curName;
     const armed = modelUninstallArmed === m.full_path;
     tr.innerHTML = `
-      <td>${m.filename}</td>
+      <td>${m.filename}${inUse ? '<span class="badge badge-running" style="margin-left:6px">使用中</span>' : ""}</td>
       <td>${m.bpw_tag}</td>
       <td>${m.size_gib.toFixed(2)} GiB</td>
       <td><span class="fit-pill ${fit.cls}">${fit.text}</span></td>
@@ -677,6 +708,7 @@ function renderModelsTable() {
       $("cfg-model").value = m.rel_path;
       tbody.querySelectorAll("tr").forEach((r) => r.classList.remove("selected"));
       tr.classList.add("selected");
+      updateModelSwitchHint();
     });
     tr.querySelector(".btn-uninstall-model").addEventListener("click", async (ev) => {
       ev.stopPropagation();
@@ -689,6 +721,8 @@ function renderModelsTable() {
     });
     tbody.appendChild(tr);
   }
+  updateCurrentModelDisplay();
+  updateModelSwitchHint();
   renderInstalledModels();
 }
 
@@ -1087,6 +1121,11 @@ async function doInstallLauncherUpdate() {
     showToast("启动器更新", msg, "success", 5000);
     $("launcher-update-text").textContent = msg;
     $("update-modal").classList.add("hidden");
+    // If nothing was scheduled (e.g. already up to date), the app stays running: re-enable.
+    if (/已是最新/.test(msg)) {
+      $("btn-launcher-install").disabled = false;
+      $("update-modal-install").disabled = false;
+    }
   } catch (e) {
     $("launcher-update-text").textContent = String(e);
     showToast("启动器更新失败", String(e), "error", 6000);
@@ -1388,6 +1427,7 @@ async function bootstrap() {
   });
 
   // Config actions
+  $("cfg-model").addEventListener("input", updateModelSwitchHint);
   $("cfg-ctx-quick").addEventListener("change", (e) => {
     if (e.target.value) {
       $("cfg-ctx").value = e.target.value;
@@ -1587,6 +1627,11 @@ async function bootstrap() {
     if (info?.has_update && appSettings.launcher_auto_popup) showLauncherUpdateModal(info);
   });
   $("btn-launcher-install").addEventListener("click", doInstallLauncherUpdate);
+  $("btn-open-project").addEventListener("click", () => {
+    invoke("open_external", { target: "https://github.com/Iridescent10-art/DM-Basalt-Launcher" }).catch(
+      (e) => showToast("打开项目页面失败", String(e), "error")
+    );
+  });
   $("update-modal-install").addEventListener("click", doInstallLauncherUpdate);
   $("update-modal-later").addEventListener("click", () => $("update-modal").classList.add("hidden"));
   $("update-modal-open").addEventListener("click", () => {

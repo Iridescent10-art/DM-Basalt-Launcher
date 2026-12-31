@@ -298,6 +298,7 @@
             <div>
               <h1>模型与启动参数</h1>
               <p class="subtitle">可视化编辑 basalt_config.json，支持跨显卡显存预估、自定义预设与配置导入导出</p>
+              <div id="cfg-current-model" class="current-model mt-8">当前使用：—</div>
             </div>
             <div class="row-actions">
               <button id="btn-import-cfg" class="btn btn-secondary">导入</button>
@@ -331,6 +332,7 @@
                 <tbody></tbody>
               </table>
             </div>
+            <div id="cfg-model-switch-hint" class="inline-alert hidden" style="margin:12px 18px 16px"></div>
           </div>
 
           <div class="card header-card">
@@ -687,6 +689,15 @@
               </div>
               <div class="setting-row">
                 <div id="launcher-update-text" class="caption">点击「检查更新」查询启动器最新版本。</div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-title">项目主页</div>
+                  <div class="caption">打开 DM-Basalt-Launcher 的 GitHub 项目页面（源码 / Issue / Release）</div>
+                </div>
+                <div class="row-actions">
+                  <button id="btn-open-project" class="btn btn-secondary btn-sm">打开项目页面</button>
+                </div>
               </div>
               <div class="setting-row">
                 <div>

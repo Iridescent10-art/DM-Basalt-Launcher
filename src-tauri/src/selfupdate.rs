@@ -6,7 +6,9 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
-use crate::updater::{apply_mirror, gh_client, resolve_download_mirror};
+use crate::updater::{
+    apply_mirror, gh_client, mirror_label, mirror_nodes, resolve_download_mirror,
+};
 
 const LAUNCHER_REPO: &str = "Iridescent10-art/DM-Basalt-Launcher";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -150,44 +152,49 @@ fn ps_quote(s: &str) -> String {
 
 /// PowerShell script: wait for the old launcher process to exit, swap in the new exe, start it again.
 fn build_update_script(pid: u32, src: &Path, dst: &Path) -> String {
+    let dst_dir = ps_quote(
+        &dst
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default(),
+    );
     let src = ps_quote(&src.to_string_lossy());
     let dst = ps_quote(&dst.to_string_lossy());
     format!(
-        "$ErrorActionPreference='SilentlyContinue'; $n=0; while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 300; $n++; if ($n -gt 120) {{ break }} }}; Start-Sleep -Milliseconds 600; for ($i=0; $i -lt 60; $i++) {{ try {{ Copy-Item -LiteralPath '{src}' -Destination '{dst}' -Force -ErrorAction Stop; break }} catch {{ Start-Sleep -Milliseconds 500 }} }}; Start-Process -FilePath '{dst}'; Start-Sleep -Milliseconds 300; Remove-Item -LiteralPath '{src}' -ErrorAction SilentlyContinue"
+        "$ErrorActionPreference='SilentlyContinue'; $deadline=(Get-Date).AddSeconds(60); while ((Get-Process -Id {pid} -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {{ Start-Sleep -Milliseconds 250 }}; Start-Sleep -Milliseconds 500; for ($i=0; $i -lt 120; $i++) {{ try {{ Copy-Item -LiteralPath '{src}' -Destination '{dst}' -Force -ErrorAction Stop; break }} catch {{ Start-Sleep -Milliseconds 400 }} }}; try {{ Start-Process -FilePath '{dst}' -WorkingDirectory '{dst_dir}' -ErrorAction Stop }} catch {{ Start-Process -FilePath '{dst}' }}; Start-Sleep -Milliseconds 400; Remove-Item -LiteralPath '{src}' -ErrorAction SilentlyContinue"
     )
 }
 
-/// Download the latest launcher exe and schedule the self-replace + restart.
-/// The caller should exit the app afterwards so the script can overwrite the exe.
-pub async fn install_launcher_update(
+/// Outcome of a self-update install attempt.
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateInstallOutcome {
+    /// Human-readable message shown to the user.
+    pub message: String,
+    /// True when a new exe was downloaded and a restart was scheduled; the caller
+    /// should exit the app so the helper script can swap the exe and relaunch it.
+    pub restart_scheduled: bool,
+}
+
+/// Download `url` into `dest`, validating against the expected asset size
+/// (0 = skip validation). Returns the number of bytes written. A mismatched or
+/// empty download is treated as a failure so the caller can fall back to another node.
+async fn download_update_exe(
     proxy: &str,
-    mirror_node: &str,
-    current: &str,
-) -> Result<String, String> {
-    let data = fetch_latest_release(proxy).await?;
-    let info = parse_update(current, &data);
-    if !info.has_update {
-        return Ok(format!("当前已是最新版本 v{}", info.current));
-    }
-    if info.exe_url.is_empty() {
-        return Err("最新 Release 未提供 exe 资产，请到发布页手动下载".to_string());
-    }
-    let (node, prefix) = resolve_download_mirror(proxy, mirror_node).await;
-    let url = apply_mirror(&prefix, &info.exe_url);
-    let dir = std::env::temp_dir().join("DM-Basalt-Launcher-update");
-    fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {}", e))?;
-    let dest = dir.join(&info.exe_name);
-    let _ = fs::remove_file(&dest);
+    url: &str,
+    dest: &Path,
+    expected_size: u64,
+) -> Result<u64, String> {
     let client = gh_client(proxy, Duration::from_secs(600))?;
     let mut resp = client
-        .get(&url)
+        .get(url)
         .send()
         .await
-        .map_err(|e| format!("下载更新失败: {}", e))?;
+        .map_err(|e| format!("下载请求失败: {}", e))?;
     if !resp.status().is_success() {
-        return Err(format!("下载更新返回状态: {}", resp.status()));
+        return Err(format!("下载返回状态: {}", resp.status()));
     }
-    let mut file = tokio::fs::File::create(&dest)
+    let _ = fs::remove_file(dest);
+    let mut file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| format!("创建更新文件失败: {}", e))?;
     let mut total = 0u64;
@@ -198,12 +205,84 @@ pub async fn install_launcher_update(
         total += chunk.len() as u64;
     }
     drop(file);
-    if info.exe_size > 0 && total != info.exe_size {
+    if total == 0 {
+        let _ = fs::remove_file(dest);
+        return Err("未收到任何数据".to_string());
+    }
+    if expected_size > 0 && total != expected_size {
+        let _ = fs::remove_file(dest);
         return Err(format!(
             "下载文件大小不符（期望 {} 字节，实际 {} 字节）",
-            info.exe_size, total
+            expected_size, total
         ));
     }
+    Ok(total)
+}
+
+/// Download the latest launcher exe and schedule the self-replace + restart.
+/// The caller should exit the app afterwards so the script can overwrite the exe.
+pub async fn install_launcher_update(
+    proxy: &str,
+    mirror_node: &str,
+    current: &str,
+) -> Result<UpdateInstallOutcome, String> {
+    let data = fetch_latest_release(proxy).await?;
+    let info = parse_update(current, &data);
+    if !info.has_update {
+        return Ok(UpdateInstallOutcome {
+            message: format!("当前已是最新版本 v{}", info.current),
+            restart_scheduled: false,
+        });
+    }
+    if info.exe_url.is_empty() {
+        return Err("最新 Release 未提供 exe 资产，请到发布页手动下载".to_string());
+    }
+    let dir = std::env::temp_dir().join("DM-Basalt-Launcher-update");
+    fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {}", e))?;
+    let dest = dir.join(&info.exe_name);
+    let _ = fs::remove_file(&dest);
+
+    // Build an ordered list of candidate sources: the selected mirror first, then
+    // GitHub direct, then every other mirror node. Deduplicated by prefix so a
+    // failing / mis-serving node never blocks the update.
+    let (sel_node, sel_prefix) = resolve_download_mirror(proxy, mirror_node).await;
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    let mut seen_prefixes: Vec<String> = Vec::new();
+    let mut add_candidate = |label: String, prefix: String| {
+        if seen_prefixes.iter().any(|p| p == &prefix) {
+            return;
+        }
+        seen_prefixes.push(prefix.clone());
+        candidates.push((label, apply_mirror(&prefix, &info.exe_url)));
+    };
+    add_candidate(mirror_label(&sel_node), sel_prefix.clone());
+    add_candidate("GitHub 官方直连".to_string(), String::new());
+    for m in mirror_nodes() {
+        if m.id == "auto" {
+            continue;
+        }
+        add_candidate(mirror_label(&m.id), m.prefix.clone());
+    }
+
+    let mut last_err = String::new();
+    let mut used_label = String::new();
+    let candidate_count = candidates.len();
+    for (label, url) in candidates {
+        match download_update_exe(proxy, &url, &dest, info.exe_size).await {
+            Ok(_) => {
+                used_label = label;
+                break;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    if used_label.is_empty() {
+        return Err(format!(
+            "下载更新失败（已尝试 {} 个下载节点）：{}",
+            candidate_count, last_err
+        ));
+    }
+
     let current_exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {}", e))?;
     let pid = std::process::id();
     let script = build_update_script(pid, &dest, &current_exe);
@@ -222,11 +301,13 @@ pub async fn install_launcher_update(
     .stderr(Stdio::null())
     .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
     cmd.spawn().map_err(|e| format!("启动更新脚本失败: {}", e))?;
-    Ok(format!(
-        "已下载 v{}（节点 {}），正在重启以完成更新...",
-        info.latest,
-        crate::updater::mirror_label(&node)
-    ))
+    Ok(UpdateInstallOutcome {
+        message: format!(
+            "已下载 v{}（节点 {}），正在重启以完成更新...",
+            info.latest, used_label
+        ),
+        restart_scheduled: true,
+    })
 }
 
 #[cfg(test)]
