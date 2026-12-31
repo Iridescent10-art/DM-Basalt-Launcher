@@ -1,5 +1,8 @@
  use std::fs;
  use std::process::Command;
+use std::os::windows::process::CommandExt;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
  /// Whether `host` indicates a LAN / all-interfaces bind (reachable by other devices).
  pub fn is_lan_host(host: &str) -> bool {
@@ -25,6 +28,7 @@ if ($ao -and -not $b) {{ 'OK' }} else {{ 'FIX' }}",
      );
      match Command::new("powershell")
          .args(["-NoProfile", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
          .output()
      {
          Ok(o) => String::from_utf8_lossy(&o.stdout).trim() == "OK",
@@ -61,10 +65,11 @@ if (-not (Get-NetFirewallRule -DisplayName '{n}' -ErrorAction SilentlyContinue))
              "-NoProfile",
              "-Command",
              &format!(
-                 "Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{}'",
+                "Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','{}'",
                  tmp_str
              ),
          ])
+        .creation_flags(CREATE_NO_WINDOW)
          .status();
      let _ = fs::remove_file(&tmp);
      true
