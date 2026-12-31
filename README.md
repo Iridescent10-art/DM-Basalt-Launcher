@@ -30,7 +30,7 @@
 cd src-tauri
 cargo build --release
 cd ..
-.\build_release.ps1   # 生成 dist/DM-Basalt-Launcher-v2.1-win-x64.zip
+.\build_release.ps1   # 生成 dist/DM-Basalt-Launcher-v2.1.1-win-x64.zip
 ```
 
 ## 系统要求

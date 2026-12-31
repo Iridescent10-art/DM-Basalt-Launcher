@@ -22,6 +22,7 @@ use monitor::collect_snapshot;
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -30,6 +31,9 @@ use updater::{
     check_branch_update, list_branches, list_branch_releases, mirror_nodes, test_mirrors,
     BranchMeta, MirrorNode, MirrorTestResult, ReleaseInfo, ReleaseVersionInfo,
 };
+
+/// Set while the launcher is exiting for a self-update: keep the model service running.
+static UPDATING: AtomicBool = AtomicBool::new(false);
 
 struct AppState {
     settings: Arc<Mutex<LauncherSettings>>,
@@ -341,6 +345,7 @@ async fn install_launcher_update(
     };
     let current = app.package_info().version.to_string();
     let msg = selfupdate::install_launcher_update(&proxy, &node, &current).await?;
+    UPDATING.store(true, Ordering::Relaxed);
     // Let the command response reach the UI, then exit so the helper script can replace the exe.
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -565,7 +570,9 @@ fn main() {
                             }
                         }
                         WindowEvent::Destroyed => {
-                            eng_close.stop_blocking();
+                            if !UPDATING.load(Ordering::Relaxed) {
+                                eng_close.stop_blocking();
+                            }
                             dl_close.cancel_blocking();
                         }
                         _ => {}

@@ -114,14 +114,6 @@ async function refreshAfterDeploy() {
   renderAgentHub();
   await scanEngineBases();
   await loadMirrorNodes();
-  if (appSettings.launcher_auto_check !== false) {
-    checkLauncherUpdate(true).then((info) => {
-      if (info?.has_update) {
-        showToast("发现启动器新版本", `v${info.latest}（当前 v${info.current}）`, "info", 5000);
-        if (appSettings.launcher_auto_popup) showLauncherUpdateModal(info);
-      }
-    });
-  }
 }
 
 // ===== 已安装底座扫描 / 卸载 =====
@@ -174,12 +166,19 @@ function renderBasesTable() {
       uninstallArmed = null;
       btn.disabled = true;
       $("base-scan-hint").textContent = "正在卸载...";
+      let msg;
       try {
-        const msg = await invoke("uninstall_engine_base", { path });
-        showToast("卸载完成", msg, "success", 5000);
-        await refreshAfterDeploy();
+        msg = await invoke("uninstall_engine_base", { path });
       } catch (e) {
         showToast("卸载失败", String(e), "error", 5000);
+        await scanEngineBases();
+        return;
+      }
+      showToast("卸载完成", msg, "success", 5000);
+      try {
+        await refreshAfterDeploy();
+      } catch (e) {
+        console.error("refresh after uninstall failed:", e);
       }
       await scanEngineBases();
     });
@@ -888,6 +887,60 @@ async function loadMirrorNodes() {
   }
 }
 
+// ===== 启动器自更新（顶层函数：refreshAfterDeploy 等顶层代码也会调用）=====
+function showLauncherUpdateModal(info) {
+  $("update-modal-title").textContent = `发现新版本 v${info.latest}`;
+  $("update-modal-text").textContent = `当前版本 v${info.current} · 发布于 ${info.published_at}`;
+  $("update-modal-notes").textContent = info.notes || "";
+  $("update-modal").classList.remove("hidden");
+}
+
+async function checkLauncherUpdate(silent = false) {
+  $("btn-launcher-update").disabled = true;
+  $("launcher-update-text").textContent = "正在检查启动器更新...";
+  try {
+    const info = await invoke("check_launcher_update");
+    launcherUpdate = info;
+    $("launcher-version").textContent = `v${info.current}`;
+    $("btn-launcher-install").disabled = !info.has_update;
+    $("launcher-update-text").textContent = info.has_update
+      ? `发现新版本 v${info.latest}（当前 v${info.current}，发布于 ${info.published_at}）`
+      : `已是最新版本 v${info.current}`;
+    if (!silent) {
+      showToast(
+        info.has_update ? "发现启动器新版本" : "启动器已是最新",
+        info.has_update ? `v${info.latest}（当前 v${info.current}）` : `当前 v${info.current}`,
+        info.has_update ? "info" : "success",
+        4000
+      );
+    }
+    return info;
+  } catch (e) {
+    $("launcher-update-text").textContent = String(e);
+    if (!silent) showToast("检查启动器更新失败", String(e), "error", 5000);
+    return null;
+  } finally {
+    $("btn-launcher-update").disabled = false;
+  }
+}
+
+async function doInstallLauncherUpdate() {
+  $("btn-launcher-install").disabled = true;
+  $("update-modal-install").disabled = true;
+  $("launcher-update-text").textContent = "正在下载新版本并准备重启...";
+  try {
+    const msg = await invoke("install_launcher_update");
+    showToast("启动器更新", msg, "success", 5000);
+    $("launcher-update-text").textContent = msg;
+    $("update-modal").classList.add("hidden");
+  } catch (e) {
+    $("launcher-update-text").textContent = String(e);
+    showToast("启动器更新失败", String(e), "error", 6000);
+    $("btn-launcher-install").disabled = false;
+    $("update-modal-install").disabled = false;
+  }
+}
+
 async function applyPreset(preset) {
   const matched = localModels.find((m) => m.filename.toLowerCase().includes(preset.matchToken.toLowerCase()));
   serveCfg = { ...serveCfg, ...preset.overrides };
@@ -1367,56 +1420,6 @@ async function bootstrap() {
   $("set-auto-popup-update").addEventListener("change", saveSettingsNow);
 
   // ===== 启动器自更新 & 镜像测速 =====
-  function showLauncherUpdateModal(info) {
-    $("update-modal-title").textContent = `发现新版本 v${info.latest}`;
-    $("update-modal-text").textContent = `当前版本 v${info.current} · 发布于 ${info.published_at}`;
-    $("update-modal-notes").textContent = info.notes || "";
-    $("update-modal").classList.remove("hidden");
-  }
-  async function checkLauncherUpdate(silent = false) {
-    $("btn-launcher-update").disabled = true;
-    $("launcher-update-text").textContent = "正在检查启动器更新...";
-    try {
-      const info = await invoke("check_launcher_update");
-      launcherUpdate = info;
-      $("launcher-version").textContent = `v${info.current}`;
-      $("btn-launcher-install").disabled = !info.has_update;
-      $("launcher-update-text").textContent = info.has_update
-        ? `发现新版本 v${info.latest}（当前 v${info.current}，发布于 ${info.published_at}）`
-        : `已是最新版本 v${info.current}`;
-      if (!silent) {
-        showToast(
-          info.has_update ? "发现启动器新版本" : "启动器已是最新",
-          info.has_update ? `v${info.latest}（当前 v${info.current}）` : `当前 v${info.current}`,
-          info.has_update ? "info" : "success",
-          4000
-        );
-      }
-      return info;
-    } catch (e) {
-      $("launcher-update-text").textContent = String(e);
-      if (!silent) showToast("检查启动器更新失败", String(e), "error", 5000);
-      return null;
-    } finally {
-      $("btn-launcher-update").disabled = false;
-    }
-  }
-  async function doInstallLauncherUpdate() {
-    $("btn-launcher-install").disabled = true;
-    $("update-modal-install").disabled = true;
-    $("launcher-update-text").textContent = "正在下载新版本并准备重启...";
-    try {
-      const msg = await invoke("install_launcher_update");
-      showToast("启动器更新", msg, "success", 5000);
-      $("launcher-update-text").textContent = msg;
-      $("update-modal").classList.add("hidden");
-    } catch (e) {
-      $("launcher-update-text").textContent = String(e);
-      showToast("启动器更新失败", String(e), "error", 6000);
-      $("btn-launcher-install").disabled = false;
-      $("update-modal-install").disabled = false;
-    }
-  }
   $("btn-launcher-update").addEventListener("click", async () => {
     const info = await checkLauncherUpdate(false);
     if (info?.has_update && appSettings.launcher_auto_popup) showLauncherUpdateModal(info);
@@ -1481,6 +1484,31 @@ async function bootstrap() {
     }
   });
   $("btn-open-rel").addEventListener("click", () => invoke("open_external", { target: latestReleaseUrl }));
+
+  // 一键更新底座到所选分支的最新版（下载 / 解压 / junction 迁移 / 切换，进度见「模型下载」页）
+  $("btn-update-base-now").addEventListener("click", async () => {
+    const branch = resolveEffectiveBranch();
+    const customRoot = (appSettings.deploy_root || "").trim();
+    const btn = $("btn-update-base-now");
+    btn.disabled = true;
+    $("set-upd-text").textContent = `正在更新 ${getBranchLabel(branch)} 底座到最新版...（详细日志见「模型下载」页）`;
+    try {
+      const rep = await invoke("deploy_base", { branch, customRoot, tag: "" });
+      $("set-upd-text").textContent = rep.message;
+      showToast("底座更新完成", rep.message, "success", 5000);
+      try {
+        await refreshAfterDeploy();
+      } catch (e) {
+        console.error("refresh after base update failed:", e);
+      }
+    } catch (e) {
+      const msg = String(e);
+      $("set-upd-text").textContent = "底座更新失败: " + msg;
+      showToast("底座更新失败", msg, "error", 6000);
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   // Events
   await listen("hw-snapshot", (e) => renderHardware(e.payload));
@@ -1571,7 +1599,11 @@ async function bootstrap() {
       const rep = await invoke("deploy_base", { branch, customRoot, tag });
       $("base-status-text").textContent = rep.message;
       showToast("底座部署完成", rep.message, "success", 5000);
-      await refreshAfterDeploy();
+      try {
+        await refreshAfterDeploy();
+      } catch (e) {
+        console.error("refresh after deploy failed:", e);
+      }
     } catch (e) {
       const msg = String(e);
       $("base-status-text").textContent = msg;
