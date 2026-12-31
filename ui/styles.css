@@ -48,23 +48,21 @@ html[data-theme="light"] {
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
-/* 左下角启动器版本号角标 */
+/* 左下角启动器版本号（侧边栏底部，正常布局流，不遮挡导航项） */
 .version-badge {
-  position: fixed;
-  left: 12px;
-  bottom: 8px;
-  z-index: 60;
+  margin-top: 2px;
+  padding: 4px 12px 2px;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 10.5px;
   line-height: 1;
   color: var(--text-muted);
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 4px 10px;
+  opacity: 0.8;
   pointer-events: none;
-  opacity: 0.85;
+  white-space: nowrap;
+  overflow: hidden;
 }
+
+.sidebar.collapsed .version-badge { display: none; }
 
 html, body {
   width: 100%;
