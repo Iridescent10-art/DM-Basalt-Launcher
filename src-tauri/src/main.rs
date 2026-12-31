@@ -476,12 +476,14 @@ async fn stop_engine(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
 
 #[tauri::command]
 async fn trim_engine_memory(state: State<'_, AppState>) -> Result<String, String> {
-    state.engine.trim_memory().await
+    let dir = { state.settings.lock().await.basalt_dir.clone() };
+    state.engine.trim_memory(&dir).await
 }
 
 #[tauri::command]
 async fn clear_engine_cache(state: State<'_, AppState>) -> Result<String, String> {
-    state.engine.clear_kv_cache().await
+    let dir = { state.settings.lock().await.basalt_dir.clone() };
+    state.engine.clear_kv_cache(&dir).await
 }
 
 #[tauri::command]
@@ -937,13 +939,28 @@ async fn engine_status(state: State<'_, AppState>) -> Result<EngineStatusPayload
 }
 
 #[tauri::command]
-async fn engine_metrics(url: String) -> Result<serde_json::Value, String> {
+async fn engine_metrics(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<serde_json::Value, String> {
+    let dir = { state.settings.lock().await.basalt_dir.clone() };
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()
         .map_err(|e| e.to_string())?;
-    let v: serde_json::Value = client
+    let mut req = client
         .get(format!("{}/metrics", url.trim_end_matches('/')))
+        .header(
+            "Authorization",
+            format!(
+                "Bearer {}",
+                std::fs::read_to_string(Path::new(&dir).join("engine_api_key.txt"))
+                    .ok()
+                    .and_then(|t| t.lines().next().map(|l| l.trim().to_string()))
+                    .unwrap_or_default()
+            ),
+        );
+    let v: serde_json::Value = req
         .send()
         .await
         .map_err(|e| format!("Failed to read engine /metrics: {}", e))?

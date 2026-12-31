@@ -39,7 +39,7 @@
 cd src-tauri
 cargo build --release
 cd ..
-powershell -ExecutionPolicy Bypass -File .\build_release.ps1   # 生成 dist/DM-Basalt-Launcher-v2.1.15-win-x64.zip
+powershell -ExecutionPolicy Bypass -File .\build_release.ps1   # 生成 dist/DM-Basalt-Launcher-v2.1.16-win-x64.zip
 ```
 
 ## 系统要求

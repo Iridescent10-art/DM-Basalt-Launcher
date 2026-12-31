@@ -67,6 +67,14 @@ Write-Output $root.ProcessId
     first.parse::<u32>().ok()
 }
 
+/// First line of the engine API key sidecar (None when no key is set).
+fn sidecar_api_key(basalt_dir: &str) -> Option<String> {
+    std::fs::read_to_string(Path::new(basalt_dir).join("engine_api_key.txt"))
+        .ok()
+        .and_then(|t| t.lines().next().map(|l| l.trim().to_string()))
+        .filter(|k| !k.is_empty())
+}
+
 fn kill_tree(pid: u32) {
     let _ = std::process::Command::new("taskkill")
         .args(["/F", "/T", "/PID", &pid.to_string()])
@@ -430,7 +438,7 @@ impl EngineManager {
         }
     }
 
-    pub async fn trim_memory(&self) -> Result<String, String> {
+    pub async fn trim_memory(&self, basalt_dir: &str) -> Result<String, String> {
         let (state, url) = {
             let g = self.inner.lock().await;
             (g.state.clone(), g.url.clone())
@@ -443,11 +451,13 @@ impl EngineManager {
             .no_proxy()
             .build()
             .map_err(|e| e.to_string())?;
-        let resp = client
+        let mut req = client
             .post(format!("{}/v1/trim", url))
-            .header("Content-Type", "application/json")
-            .body("{}")
-            .send()
+            .header("Content-Type", "application/json");
+        if let Some(k) = sidecar_api_key(basalt_dir) {
+            req = req.header("Authorization", format!("Bearer {}", k));
+        }
+        let resp = req.body("{}").send()
             .await
             .map_err(|e| format!("调用 /v1/trim 失败: {}", e))?;
         let status = resp.status();
@@ -455,7 +465,7 @@ impl EngineManager {
         Ok(format!("内存回收已触发 ({}) {}", status.as_u16(), body.trim()))
     }
 
-    pub async fn clear_kv_cache(&self) -> Result<String, String> {
+    pub async fn clear_kv_cache(&self, basalt_dir: &str) -> Result<String, String> {
         let (state, url) = {
             let g = self.inner.lock().await;
             (g.state.clone(), g.url.clone())
@@ -468,11 +478,13 @@ impl EngineManager {
             .no_proxy()
             .build()
             .map_err(|e| e.to_string())?;
-        let resp = client
+        let mut req = client
             .post(format!("{}/v1/cache/clear", url))
-            .header("Content-Type", "application/json")
-            .body("{}")
-            .send()
+            .header("Content-Type", "application/json");
+        if let Some(k) = sidecar_api_key(basalt_dir) {
+            req = req.header("Authorization", format!("Bearer {}", k));
+        }
+        let resp = req.body("{}").send()
             .await
             .map_err(|e| format!("调用 /v1/cache/clear 失败: {}", e))?;
         let status = resp.status();
