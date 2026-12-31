@@ -1244,7 +1244,7 @@ async function bootstrap() {
     .then((v) => { const el = $("app-version-badge"); if (el) el.textContent = "v" + v; })
     .catch(() => {});
   const win = getCurrentWindow();
-  $("win-min").addEventListener("click", () => win.hide()); // 最小化到系统托盘
+  $("win-min").addEventListener("click", () => win.minimize()); // 最小化到任务栏
   $("win-max").addEventListener("click", () => win.toggleMaximize());
   $("win-close").addEventListener("click", () => win.close());
 
