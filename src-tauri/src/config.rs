@@ -21,6 +21,31 @@ pub fn settings_file_path() -> PathBuf {
     PathBuf::from("launcher_settings.json")
 }
 
+// 设置不再以单独文件形式保存在 exe 旁，而是写入当前用户注册表（HKCU），
+// 避免在软件目录下生成 launcher_settings.json。
+const REG_KEY_PATH: &str = r"Software\DM-Basalt-Launcher";
+const REG_VALUE_NAME: &str = "settings";
+
+fn reg_set_settings(json: &str) -> Result<(), String> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = hkcu
+        .create_subkey(REG_KEY_PATH)
+        .map_err(|e| format!("创建注册表项失败: {}", e))?;
+    key.set_value(REG_VALUE_NAME, &json)
+        .map_err(|e| format!("保存设置失败: {}", e))
+}
+
+fn reg_get_settings() -> Option<String> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey(REG_KEY_PATH).ok()?;
+    let v: String = key.get_value(REG_VALUE_NAME).ok()?;
+    if v.trim().is_empty() {
+        None
+    } else {
+        Some(v)
+    }
+}
+
 pub fn detect_windows_proxy() -> String {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Ok(key) = hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") {
@@ -256,28 +281,44 @@ impl LauncherSettings {
         }
     }
 
+    fn sanitize(&mut self) {
+        if self.basalt_dir.trim().is_empty() || !Path::new(&self.basalt_dir).exists() {
+            self.basalt_dir = auto_detect_basalt_dir();
+        }
+        if !["ask", "minimize", "exit"].contains(&self.close_action.as_str()) {
+            self.close_action = "ask".to_string();
+        }
+    }
+
     pub fn load() -> Self {
-        let p = settings_file_path();
-        if let Ok(text) = fs::read_to_string(&p) {
+        // 优先从注册表读取（设置不再以单独文件保存）
+        if let Some(text) = reg_get_settings() {
             if let Ok(mut s) = serde_json::from_str::<LauncherSettings>(&text) {
-                if s.basalt_dir.trim().is_empty() || !Path::new(&s.basalt_dir).exists() {
-                    s.basalt_dir = auto_detect_basalt_dir();
-                }
-                if !["ask", "minimize", "exit"].contains(&s.close_action.as_str()) {
-                    s.close_action = "ask".to_string();
-                }
+                s.sanitize();
                 return s;
             }
         }
-        let s = Self::default();
+        // 兼容旧版：读取 exe 旁的 launcher_settings.json，迁移到注册表后删除该文件
+        let p = settings_file_path();
+        if let Ok(text) = fs::read_to_string(&p) {
+            if let Ok(mut s) = serde_json::from_str::<LauncherSettings>(&text) {
+                s.sanitize();
+                if let Ok(json) = serde_json::to_string_pretty(&s) {
+                    let _ = reg_set_settings(&json);
+                }
+                let _ = fs::remove_file(&p);
+                return s;
+            }
+        }
+        let mut s = Self::default();
+        s.sanitize();
         let _ = s.save();
         s
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let p = settings_file_path();
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&p, text).map_err(|e| format!("保存设置失败: {}", e))
+        reg_set_settings(&text)
     }
 }
 
