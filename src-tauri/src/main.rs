@@ -43,6 +43,60 @@ static UPDATING: AtomicBool = AtomicBool::new(false);
 static TRAY_CLICK_SEQ: AtomicU32 = AtomicU32::new(0);
 static TRAY_CLICK_COUNT: AtomicU32 = AtomicU32::new(0);
 
+/// Win32 layered-alpha helpers for fading the tray popup as a whole window.
+/// WebView2 keeps producing offscreen frames while the window is hidden, so
+/// CSS animations finish before the window is ever presented; an OS-level
+/// alpha ramp is the only timing we can fully trust.
+#[cfg(windows)]
+mod win_fade {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
+        fn GetLayeredWindowAttributes(
+            hwnd: isize,
+            cr_key: *mut u32,
+            alpha: *mut u8,
+            flags: *mut u32,
+        ) -> i32;
+        fn SetLayeredWindowAttributes(hwnd: isize, cr_key: u32, alpha: u8, dw_flags: u32) -> i32;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_LAYERED: isize = 0x0008_0000;
+    const LWA_ALPHA: u32 = 0x2;
+
+    /// Mark the window layered; initialize alpha only when the bit is newly added,
+    /// so repeated calls never clobber the current fade state.
+    pub fn ensure_layered(hwnd: isize) {
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if ex & WS_EX_LAYERED == 0 {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            }
+        }
+    }
+
+    pub fn get_alpha(hwnd: isize) -> u8 {
+        let mut alpha = 255u8;
+        unsafe {
+            if GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, std::ptr::null_mut()) == 0 {
+                return 255;
+            }
+        }
+        alpha
+    }
+
+    pub fn set_alpha(hwnd: isize, alpha: u8) {
+        unsafe {
+            SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+        }
+    }
+}
+
+/// Bumped on every popup fade so a stale ramp stops mid-flight (rapid toggling).
+static POPUP_FADE_GEN: AtomicU32 = AtomicU32::new(0);
+
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -51,33 +105,100 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
-fn hide_popup(app: &AppHandle) {
-    // Fade out first (popup-hide-start triggers the frontend animation), then actually hide.
+/// Popup slide distance (px) used by the open/close flyout animation.
+const POPUP_SLIDE_OFFSET: i32 = 32;
+
+/// Animate the popup between flyout states: window position (offset from the
+/// bottom-right target, ease-out) plus layered alpha, over `total_ms`.
+/// Position moves are applied by DWM reliably even for WebView2 windows,
+/// whose content ignores the parent's LWA_ALPHA. A newer fade (gen mismatch)
+/// aborts an in-flight one so rapid toggling never fights.
+#[cfg(windows)]
+fn animate_popup(
+    app: &AppHandle,
+    from_off: i32,
+    to_off: i32,
+    from_alpha: u8,
+    to_alpha: u8,
+    total_ms: u64,
+    gen: u32,
+) {
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
+        let Some(w) = app2.get_webview_window("popup") else {
+            return;
+        };
+        let Ok(hwnd) = w.hwnd() else {
+            return;
+        };
+        let hwnd = hwnd.0 as isize;
+        let Some((tx, ty)) = popup_target_pos(&app2) else {
+            return;
+        };
+        let steps: i32 = 10;
+        for i in 1..=steps {
+            if POPUP_FADE_GEN.load(Ordering::Relaxed) != gen {
+                return;
+            }
+            let f = i as f32 / steps as f32;
+            let eased = 1.0 - (1.0 - f) * (1.0 - f);
+            let off = from_off as f32 + (to_off - from_off) as f32 * eased;
+            let alpha =
+                (from_alpha as f32 + (to_alpha as f32 - from_alpha as f32) * eased).clamp(0.0, 255.0) as u8;
+            let _ = w.set_position(PhysicalPosition::new(tx, ty + off.round() as i32));
+            win_fade::set_alpha(hwnd, alpha);
+            tokio::time::sleep(Duration::from_millis(total_ms / steps as u64)).await;
+        }
+        if POPUP_FADE_GEN.load(Ordering::Relaxed) == gen {
+            let _ = w.set_position(PhysicalPosition::new(tx, ty + to_off));
+            win_fade::set_alpha(hwnd, to_alpha);
+        }
+    });
+}
+
+fn hide_popup(app: &AppHandle) {
+    // OS-level slide-down + fade-out, then hide the window.
+    let gen = POPUP_FADE_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(w) = app.get_webview_window("popup") {
+        let _ = w.emit("popup-hide-start", ());
+    }
+    #[cfg(windows)]
+    {
+        // Read the current alpha while the window is still visible.
+        let from = app
+            .get_webview_window("popup")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| win_fade::get_alpha(h.0 as isize))
+            .unwrap_or(255);
+        animate_popup(app, 0, POPUP_SLIDE_OFFSET, from, 0, 120, gen);
+    }
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(145)).await;
+        if POPUP_FADE_GEN.load(Ordering::Relaxed) != gen {
+            return;
+        }
         if let Some(w) = app2.get_webview_window("popup") {
-            let _ = w.emit("popup-hide-start", ());
-            tokio::time::sleep(Duration::from_millis(130)).await;
+            // Keep alpha at 0 while hidden: the next open ramps up from 0
+            // explicitly; a stale 255 would make the first presented frame pop in.
             let _ = w.hide();
         }
     });
 }
 
-/// Place the floating window at the bottom-right of the screen (just above the taskbar), mimicking the tray popup position.
-fn position_popup(app: &AppHandle) {
-    let Some(w) = app.get_webview_window("popup") else {
-        return;
-    };
-    let Ok(Some(mon)) = w.primary_monitor() else { return };
-    let Ok(win) = w.outer_size() else { return };
+/// Bottom-right target position for the popup (just above the taskbar).
+fn popup_target_pos(app: &AppHandle) -> Option<(i32, i32)> {
+    let w = app.get_webview_window("popup")?;
+    let mon = w.primary_monitor().ok()??;
+    let win = w.outer_size().ok()?;
+    if win.width == 0 || win.height == 0 {
+        return None;
+    }
     let pos = *mon.position();
     let size = *mon.size();
-    if win.width == 0 || win.height == 0 {
-        return;
-    }
     let x = pos.x + size.width as i32 - win.width as i32 - 16;
     let y = pos.y + size.height as i32 - win.height as i32 - 60;
-    let _ = w.set_position(PhysicalPosition::new(x, y));
+    Some((x, y))
 }
 
 fn toggle_popup(app: &AppHandle) {
@@ -85,11 +206,25 @@ fn toggle_popup(app: &AppHandle) {
         return;
     };
     if w.is_visible().unwrap_or(false) {
-        let _ = w.hide();
+        hide_popup(app);
     } else {
-        position_popup(app);
+        let Some((tx, ty)) = popup_target_pos(app) else {
+            return;
+        };
+        let gen = POPUP_FADE_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+        // Start below the target so the slide-up is visible from frame one.
+        let _ = w.set_position(PhysicalPosition::new(tx, ty + POPUP_SLIDE_OFFSET));
+        #[cfg(windows)]
+        if let Ok(hwnd) = w.hwnd() {
+            // Config windows are created asynchronously: the HWND may not exist
+            // during setup, so ensure the window is layered right before showing.
+            win_fade::ensure_layered(hwnd.0 as isize);
+            win_fade::set_alpha(hwnd.0 as isize, 0);
+        }
         let _ = w.show();
         let _ = w.set_focus();
+        #[cfg(windows)]
+        animate_popup(app, POPUP_SLIDE_OFFSET, 0, 0, 255, 170, gen);
         let _ = w.emit("popup-shown", ());
     }
 }
@@ -885,13 +1020,15 @@ fn main() {
 
             // The popup window intercepts the close request: only hide, do not destroy.
             if let Some(pw) = app.get_webview_window("popup") {
+                #[cfg(windows)]
+                if let Ok(hwnd) = pw.hwnd() {
+                    win_fade::ensure_layered(hwnd.0 as isize);
+                }
                 let pw_app = app.handle().clone();
                 pw.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
-                        if let Some(w) = pw_app.get_webview_window("popup") {
-                            let _ = w.hide();
-                        }
+                        hide_popup(&pw_app);
                     }
                 });
             }
