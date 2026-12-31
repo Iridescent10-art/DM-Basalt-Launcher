@@ -622,7 +622,14 @@ fn main() {
             let quit_item = MenuItem::with_id(app, "tray_quit", "退出并停止服务", true, None::<&str>)?;
             let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
             let eng_tray = engine.clone();
+            let tray_icon = match app.default_window_icon() {
+                Some(icon) => icon.clone(),
+                None => tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))
+                    .expect("tray fallback icon")
+                    .to_owned(),
+            };
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .icon(tray_icon)
                 .tooltip("DM-Basalt-Launcher")
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
@@ -655,9 +662,6 @@ fn main() {
                         }
                     }
                 });
-            if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
-            }
             let _tray = tray_builder.build(app);
 
             // Background hardware monitor loop
