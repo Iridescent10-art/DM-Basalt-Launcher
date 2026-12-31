@@ -1021,7 +1021,7 @@ async function saveSettingsNow() {
 
 async function bootstrap() {
   const win = getCurrentWindow();
-  $("win-min").addEventListener("click", () => win.minimize());
+  $("win-min").addEventListener("click", () => win.hide()); // 最小化到系统托盘
   $("win-max").addEventListener("click", () => win.toggleMaximize());
   $("win-close").addEventListener("click", () => win.close());
 
@@ -1037,7 +1037,7 @@ async function bootstrap() {
   $("close-minimize").addEventListener("click", async () => {
     hideCloseModal();
     await rememberCloseAction("minimize");
-    win.minimize();
+    win.hide();
   });
   $("close-exit").addEventListener("click", async () => {
     hideCloseModal();
@@ -1485,17 +1485,16 @@ async function bootstrap() {
   });
   $("btn-open-rel").addEventListener("click", () => invoke("open_external", { target: latestReleaseUrl }));
 
-  // 一键更新底座到所选分支的最新版（下载 / 解压 / junction 迁移 / 切换，进度见「模型下载」页）
+  // 一键原地更新当前底座到所选分支的最新版（保留目录 / 配置 / 模型 / venv）
   $("btn-update-base-now").addEventListener("click", async () => {
     const branch = resolveEffectiveBranch();
-    const customRoot = (appSettings.deploy_root || "").trim();
     const btn = $("btn-update-base-now");
     btn.disabled = true;
-    $("set-upd-text").textContent = `正在更新 ${getBranchLabel(branch)} 底座到最新版...（详细日志见「模型下载」页）`;
+    $("set-upd-text").textContent = `正在原地更新 ${getBranchLabel(branch)} 底座到最新版...（详细日志见「模型下载」页）`;
     try {
-      const rep = await invoke("deploy_base", { branch, customRoot, tag: "" });
+      const rep = await invoke("update_base_in_place", { branch });
       $("set-upd-text").textContent = rep.message;
-      showToast("底座更新完成", rep.message, "success", 5000);
+      showToast("底座更新完成", rep.message, "success", 6000);
       try {
         await refreshAfterDeploy();
       } catch (e) {

@@ -952,3 +952,169 @@ fn sibling_unique_dir(base: &Path, prefix: &str) -> Option<PathBuf> {
         }
     }
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateBaseReport {
+    pub basalt_dir: String,
+    pub branch: String,
+    pub label: String,
+    pub tag: String,
+    pub old_version: String,
+    pub new_version: String,
+    pub restarted: bool,
+    pub message: String,
+}
+
+fn exe_version(exe: &Path) -> String {
+    std::process::Command::new(exe)
+        .arg("--version")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+fn copy_tree_over(src: &Path, dst: &Path, skip: &[&str]) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("创建目录 {} 失败: {}", dst.display(), e))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("读取目录 {} 失败: {}", src.display(), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if skip.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        let sp = entry.path();
+        let dp = dst.join(&name);
+        if sp.is_dir() {
+            copy_tree_over(&sp, &dp, skip)?;
+        } else {
+            if let Some(parent) = dp.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::copy(&sp, &dp).map_err(|e| format!("复制 {} 失败: {}", sp.display(), e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Update the *current* base in place: download the latest release of `branch` and overlay its
+/// engine files onto `base_dir`, keeping models/, .venv and basalt_config.json untouched.
+/// Stops a running model service before replacing files and restarts it afterwards.
+pub async fn update_base_in_place(
+    app: AppHandle,
+    mgr: DownloadManager,
+    engine: EngineManager,
+    base_dir: String,
+    branch: String,
+    proxy: String,
+    mirror_node: String,
+    host: String,
+    port: u16,
+    open_webui: bool,
+) -> Result<UpdateBaseReport, String> {
+    let base = PathBuf::from(&base_dir);
+    let exe = base.join("bin").join("basalt.exe");
+    if !exe.is_file() {
+        return Err(format!(
+            "当前引擎目录不是有效的底座（缺少 {}）",
+            exe.display()
+        ));
+    }
+    mgr.deploy_token.store(false, Ordering::Relaxed);
+    let old_version = exe_version(&exe);
+    emit_log(
+        &app,
+        format!("[原地更新] 当前底座: {}（{}）", base_dir, old_version),
+    );
+    let info = check_branch_update(branch.clone(), proxy.clone()).await?;
+    if info.win_asset_url.is_empty() {
+        return Err(format!(
+            "{} 的最新 Release 没有 Windows x64 zip 包",
+            info.label
+        ));
+    }
+    emit_log(
+        &app,
+        format!(
+            "[原地更新] {} 最新 Release: {}（{}）",
+            info.label, info.tag, info.repo
+        ),
+    );
+    let (node_id, prefix) = resolve_download_mirror(&proxy, &mirror_node).await;
+    let dl_url = apply_mirror(&prefix, &info.win_asset_url);
+    emit_log(
+        &app,
+        format!(
+            "[镜像] 下载节点: {} · {}",
+            mirror_label(&node_id),
+            if prefix.is_empty() {
+                "GitHub 官方直连".to_string()
+            } else {
+                dl_url.clone()
+            }
+        ),
+    );
+    emit_progress(&app, format!("正在下载 {} ...", info.tag));
+
+    let tmp = std::env::temp_dir().join("basalt-base-update");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| format!("创建临时目录失败: {}", e))?;
+    let zip_path = tmp.join("release.zip");
+    let written = download_zip(&dl_url, &zip_path, &proxy, &mgr.deploy_token, &app).await?;
+    emit_log(
+        &app,
+        format!("[下载] 完成 {:.1} MiB", written as f64 / 1048576.0),
+    );
+    emit_progress(&app, "正在解压...".to_string());
+    let stage = tmp.join("stage");
+    extract_zip(&zip_path, &stage)?;
+    let root =
+        locate_engine_root(&stage).ok_or_else(|| "压缩包中未找到 bin/basalt.exe".to_string())?;
+
+    let was_running = engine.status().await.state != "stopped";
+    if was_running {
+        emit_progress(&app, "正在停止模型服务...".to_string());
+        engine.stop(&app).await;
+    }
+    emit_progress(
+        &app,
+        "正在原地替换底座文件（保留配置 / 模型 / 虚拟环境）...".to_string(),
+    );
+    copy_tree_over(
+        &root,
+        &base,
+        &["models", ".venv", "basalt_config.json", "launcher_settings.json"],
+    )?;
+    let _ = fs::remove_dir_all(&tmp);
+    let new_version = exe_version(&exe);
+
+    let mut restarted = false;
+    if was_running {
+        emit_progress(&app, "正在重新启动模型服务...".to_string());
+        match engine
+            .start(app.clone(), base_dir.clone(), host, port, open_webui)
+            .await
+        {
+            Ok(_) => restarted = true,
+            Err(e) => emit_log(&app, format!("[警告] 自动重启服务失败: {}", e)),
+        }
+    }
+    let message = format!(
+        "{} 底座已原地更新：{} → {}（目录不变，配置/模型保留）{}",
+        info.label,
+        if old_version.is_empty() { "?" } else { old_version.as_str() },
+        info.tag,
+        if restarted { "，服务已重启" } else { "" }
+    );
+    emit_log(&app, format!("[完成] {}", message));
+    Ok(UpdateBaseReport {
+        basalt_dir: base_dir,
+        branch: info.branch,
+        label: info.label,
+        tag: info.tag,
+        old_version,
+        new_version,
+        restarted,
+        message,
+    })
+}

@@ -15,7 +15,9 @@ use config::{
     hf_endpoint, scan_basalt_models, BasaltServeConfig, CustomPreset, EnvHealth,
     LauncherSettings, ModelEntryInfo,
 };
-use deployer::{deploy_base as run_deploy_base, DeployReport};
+use deployer::{
+    deploy_base as run_deploy_base, update_base_in_place as run_update_base_in_place, DeployReport,
+};
 use downloader::{fetch_hf_repo_files, start_xet_download, DownloadManager, RemoteBasaltFile};
 use engine::{EngineManager, EngineStatusPayload};
 use monitor::collect_snapshot;
@@ -26,6 +28,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tokio::sync::Mutex;
 use updater::{
     check_branch_update, list_branches, list_branch_releases, mirror_nodes, test_mirrors,
@@ -410,6 +414,39 @@ async fn deploy_base(
 }
 
 #[tauri::command]
+async fn update_base_in_place(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    branch: String,
+) -> Result<deployer::UpdateBaseReport, String> {
+    let (proxy, current, mirror_node, host, port, auto_open) = {
+        let g = state.settings.lock().await;
+        let cfg = BasaltServeConfig::load_from_dir(&g.basalt_dir, &g.models_dir);
+        (
+            g.effective_proxy(),
+            g.basalt_dir.clone(),
+            g.gh_mirror_node.clone(),
+            cfg.host,
+            cfg.port,
+            g.auto_open_webui,
+        )
+    };
+    run_update_base_in_place(
+        app,
+        state.downloader.clone(),
+        state.engine.clone(),
+        current,
+        branch,
+        proxy,
+        mirror_node,
+        host,
+        port,
+        auto_open,
+    )
+    .await
+}
+
+#[tauri::command]
 fn cancel_base_deploy(state: State<'_, AppState>) -> Result<(), String> {
     state.downloader.set_deploy_cancel(true);
     Ok(())
@@ -557,7 +594,7 @@ fn main() {
                                 "minimize" => {
                                     api.prevent_close();
                                     if let Some(w) = app_evt.get_webview_window("main") {
-                                        let _ = w.minimize();
+                                        let _ = w.hide();
                                     }
                                 }
                                 "exit" => {
@@ -579,6 +616,49 @@ fn main() {
                     }
                 });
             }
+
+            // System tray: minimize hides to tray; click the icon to restore.
+            let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "tray_quit", "退出并停止服务", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let eng_tray = engine.clone();
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .tooltip("DM-Basalt-Launcher")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(move |app, event| match event.id().as_ref() {
+                    "tray_show" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.unminimize();
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "tray_quit" => {
+                        eng_tray.stop_blocking();
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.unminimize();
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _tray = tray_builder.build(app);
 
             // Background hardware monitor loop
             let app_handle = app.handle().clone();
@@ -626,6 +706,7 @@ fn main() {
             install_launcher_update,
             list_base_releases,
             deploy_base,
+            update_base_in_place,
             cancel_base_deploy,
             scan_engine_bases,
             uninstall_engine_base,
